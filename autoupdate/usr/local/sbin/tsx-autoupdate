@@ -353,6 +353,27 @@ changed_names_to() {
 	eval "$1=\$_cn_v"
 }
 
+# fetched_exactly DIR NAME=VERSION...: exit 0 when DIR holds the regular file
+# NAME-VERSION.apk (the name that apk fetch gives) of each pair and nothing
+# else. Else exit 1, and FX_WHY names the missing or the other file.
+FX_WHY=
+fetched_exactly() {
+	_fx_d=$1; shift
+	for _fx_p in "$@"; do
+		_fx_f=$_fx_d/${_fx_p%%=*}-${_fx_p#*=}.apk
+		if [ ! -f "$_fx_f" ] || [ -L "$_fx_f" ]; then FX_WHY="no ${_fx_f##*/}"; return 1; fi
+	done
+	for _fx_f in "$_fx_d"/* "$_fx_d"/.[!.]* "$_fx_d"/..?*; do
+		[ -e "$_fx_f" ] || [ -L "$_fx_f" ] || continue
+		_fx_ok=0
+		for _fx_p in "$@"; do
+			[ "$_fx_f" = "$_fx_d/${_fx_p%%=*}-${_fx_p#*=}.apk" ] && { _fx_ok=1; break; }
+		done
+		[ $_fx_ok = 1 ] || { FX_WHY="also ${_fx_f##*/}"; return 1; }
+	done
+	return 0
+}
+
 # restart_by_files PENDING_LIST: the restart class by files (see "Board
 # hooks"). PENDING_LIST is the field pending_list ("name (old -> new); ...").
 # It sets RBF to 1 (a package of the restart class, or any failure) or 0, and
@@ -378,10 +399,16 @@ restart_by_files() {
 	fi
 	fd=$STATE/fetch
 	rm -rf "$fd"; mkdir -p "$fd" || { log "restart class by files: cannot make $fd: decision 1"; return 0; }
+	# By name: apk-tools 3 fetches no NAME=VERSION ("unable to select
+	# package"). apk fetch takes the best version of the repositories, so the
+	# folder must then hold exactly NAME-VERSION.apk of each pending version.
 	# shellcheck disable=SC2086
-	apk fetch --no-logfile --timeout "$APK_NET_TIMEOUT" ${APK_FORCE:-} -o "$fd" $pairs >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
+	apk fetch --no-logfile --timeout "$APK_NET_TIMEOUT" ${APK_FORCE:-} -o "$fd" $RBF_NAMES >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
+	# shellcheck disable=SC2086
 	if [ $frc -ne 0 ]; then
 		log "restart class by files: apk fetch FAILED rc=$frc: decision 1"
+	elif ! fetched_exactly "$fd" $pairs; then
+		log "restart class by files: the fetched files are not the pending versions ($FX_WHY): decision 1"
 	else
 		# shellcheck disable=SC2086
 		out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" decide "$fd" $pairs 2>&1 8>&- 9>&-); drc=$?

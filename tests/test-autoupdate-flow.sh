@@ -56,10 +56,20 @@ case "\$1 \${2:-}" in
 	cat "$T/update.txt" 2>/dev/null; exit "\${APK_UPDATE_RC:-0}";;
 "upgrade --simulate") cat "$T/sim.txt" 2>/dev/null; exit 0;;
 "fetch -o")
-	# apk fetch -o DIR NAME...: one empty file for each name (the stub classifier does not read them)
-	d=\$3; shift 3
-	for n in "\$@"; do : > "\$d/\$n.fetched"; done
-	ls "\$d" > "$T/fetch.seen"
+	# apk fetch -o DIR NAME...: as apk-tools 3.0.9, a version constraint is refused ("unable to select
+	# package", rc 1); a name gives one empty file NAME-VERSION.apk (the stub classifier does not read it):
+	# the version of the simulation, or of the line "NAME VERSION" of fetch.ver (a version that is not the
+	# pending one); FETCH_EXTRA: one more file; FETCH_NONE=1: no file (rc 0)
+	d=\$3; shift 3; frc=0
+	for n in "\$@"; do
+		case \$n in *[=~\<\>]*) echo "\${n%%[=~<>]*}: unable to select package (or its dependencies)"; frc=1; continue;; esac
+		v=\$(awk -v n="\$n" '\$1 == n { print \$2; exit }' "$T/fetch.ver" 2>/dev/null)
+		[ -n "\$v" ] || v=\$(sed -n "s/.* \$n (.* -> \\([^)]*\\)).*/\\1/p" "$T/sim.txt" | head -n 1)
+		[ -n "\${FETCH_NONE:-}" ] || : > "\$d/\$n-\$v.apk"
+	done
+	[ -z "\${FETCH_EXTRA:-}" ] || : > "\$d/\$FETCH_EXTRA"
+	ls -A "\$d" > "$T/fetch.seen"
+	[ \$frc = 0 ] || exit \$frc
 	exit "\${APK_FETCH_RC:-0}";;
 "upgrade "|"upgrade --force-missing-repositories")
 	# a descriptor of the lock of tsx-autoupdate must not reach apk
@@ -1094,13 +1104,14 @@ chmod +x "$T/bin/rclass"
 export TSX_RESTART_BY_FILES=on TSX_BOOT_PATH_SERVICES="boot-ok mark" TSX_RESTART_CLASS="$T/bin/rclass"
 rcl() { [ -f "$T/rclass.calls" ] && tr '\n' ',' < "$T/rclass.calls" | sed 's/,$//'; }
 rbf() {  # rbf N: a fresh state with libfoo pending (needs no restart by name)
-	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/rclass.owned" "$T/fetch.seen"
+	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/rclass.owned" "$T/fetch.seen" "$T/fetch.ver"
 	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
 }
 rbf 74
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:00 run now >/dev/null
 chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the classifier says 0: no arm decision, no restart"
-chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo=1.1-r0.fetched" "20l-18: apk fetch of the pending package (NAME=VERSION) into the fetch folder"
+chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo-1.1-r0.apk" "20l-18: apk fetch of the pending package into the fetch folder (NAME-VERSION.apk)"
+grep -qx "APK fetch -o $T/state/fetch libfoo" "$T/apk.calls" || { echo "FAIL: 20l-18: apk fetch not by the bare name (apk-tools 3 refuses NAME=VERSION): $(grep '^APK fetch' "$T/apk.calls")"; fail=1; }
 chk "$(rcl)" "--service boot-ok mark owned libfoo,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0" "20l-18: the classifier: owned first, then decide with the board's services, the folder and NAME=VERSION"
 grep -q '^fetch -o .* nonet=0 timeout=20$' "$T/apk.opts" || { echo "FAIL: 20l-18: apk fetch without --timeout 20: $(grep '^fetch' "$T/apk.opts")"; fail=1; }
 [ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the fetch folder stays"; fail=1; }
@@ -1116,6 +1127,30 @@ chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/1" "2
 rbf 77
 TSX_FAKE_POST_UPDATE_RC=0 APK_FETCH_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
 chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: a failed apk fetch: 1, decide does not run"
+# the fetched file is not the pending version (apk fetch takes the best version of the repositories; the
+# install takes the pending one): 1, decide does not run; the same for a missing file and for one more file
+rbf 91; echo 'libfoo 1.2-r0' > "$T/fetch.ver"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)/$(cat "$T/fetch.seen")" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo/libfoo-1.2-r0.apk" "20l-18: another version fetched: 1, decide does not run"
+grep -q 'the fetched files are not the pending versions (no libfoo-1.1-r0.apk): decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other version"; fail=1; }
+rbf 92
+FETCH_NONE=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: apk fetch rc 0 but no file: 1, decide does not run"
+rbf 93; : > "$T/tsx-autoupdate.log"
+FETCH_EXTRA=libbar-1-r0.apk TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: one more file in the fetch folder: 1, decide does not run"
+grep -q 'the fetched files are not the pending versions (also libbar-1-r0.apk): decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other file"; fail=1; }
+rbf 94
+FETCH_EXTRA=.libfoo-1.1-r0.apk.part TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-18: a hidden file in the fetch folder: 1"
+# two pending packages, one name with a dot and a plus: both fetched by name, 0
+rbf 95; printf '(1/2) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n(2/2) Upgrading gtk+2.0.x (2.24-r0 -> 2.25_p1-r3)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep '^APK fetch' "$T/apk.calls")/$(tr '\n' ' ' < "$T/fetch.seen")" "pre 0 shell,post 0 shell/APK fetch -o $T/state/fetch libfoo gtk+2.0.x/gtk+2.0.x-2.25_p1-r3.apk libfoo-1.1-r0.apk " "20l-18: two packages, a name with a dot and a plus: by name, 0"
+chk "$(rcl)" "--service boot-ok mark owned libfoo gtk+2.0.x,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0 gtk+2.0.x=2.25_p1-r3" "20l-18: two packages: decide gets NAME=VERSION of both"
+# a pending package that a version constraint names would be refused by apk-tools 3 (the old form): the stub refuses it too
+out=$(PATH="$T/bin:$PATH" apk fetch -o "$T" 'libfoo=1.1-r0'); rc=$?
+chk "$rc/$out" "1/libfoo: unable to select package (or its dependencies)" "20l-18: the apk stub refuses NAME=VERSION as apk-tools 3.0.9 does"
 # the installed files decide (owned exit 1): 1 with no fetch
 rbf 86; echo 1 > "$T/rclass.owned"
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:16 run now >/dev/null
