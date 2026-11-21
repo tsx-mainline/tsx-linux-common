@@ -63,8 +63,12 @@ case "\$1 \${2:-}" in
 	cp "$T/run/update-ha-state.json" "$T/during.json" 2>/dev/null; cp "$T/run/update.state" "$T/during.state" 2>/dev/null
 	# A good install makes the next board version the installed one.
 	if [ "\${APK_UPGRADE_RC:-0}" = 0 ] && [ -f "$T/board.next" ]; then mv "$T/board.next" "$T/board.ver"; fi
+	# what apk installs although the simulation did not list it (also after a failed upgrade)
+	if [ -f "$T/musl.next" ]; then mv "$T/musl.next" "$T/musl.ver"; fi
+	if [ -f "$T/info.empty.next" ]; then mv "$T/info.empty.next" "$T/info.empty"; fi
 	exit "\${APK_UPGRADE_RC:-0}";;
-"info -v") printf 'libfoo-%s-r0\nmusl-1.2.5-r0\ntsx-base-%s-r0\n' "\${LIBFOO_INSTALLED:-1.0.0}" "\$(cat "$T/base.ver")"
+"info -v") [ -f "$T/info.empty" ] && exit 0
+	printf 'libfoo-%s-r0\nmusl-%s-r0\ntsx-base-%s-r0\n' "\${LIBFOO_INSTALLED:-1.0.0}" "\$(cat "$T/musl.ver" 2>/dev/null || echo 1.2.5)" "\$(cat "$T/base.ver")"
 	# the board package and one of its subpackages (a digit must follow the name)
 	# BOARDPKG names the board package (a test of TSX_PKG_PREFIX sets it)
 	[ -f "$T/board.ver" ] && printf '%s-%s-r2\n%s-ha-9.9.9-r0\n' "\${BOARDPKG:-tsx-fake-board}" "\$(cat "$T/board.ver")" "\${BOARDPKG:-tsx-fake-board}"
@@ -436,6 +440,7 @@ printf 'ENABLED=1\nWINDOW=03:00-05:00\nREBOOT=auto\n' > "$T/autoupdate.conf"
 reset_state() {  # a panel that booted with the board 0.3.5, nothing pending
 	rm -rf "$T/state" "$T/run" "$T/state/reboot-marker"; : > "$T/sim.txt"; : > "$T/update.txt"
 	echo 0.3.5 > "$T/board.ver"; rm -f "$T/board.next"; echo 0.3.5 > "$T/base.ver"
+	rm -f "$T/musl.ver" "$T/musl.next" "$T/info.empty" "$T/info.empty.next"
 	echo "boot-$1" > "$T/bootid"; echo blank > "$T/idled"; reset_calls
 }
 SIM_BOARD='(1/2) Upgrading tsx-fake-board (0.3.5-r2 -> 0.3.6-r0)\n(2/2) Upgrading tsx-base (0.3.5-r0 -> 0.3.6-r0)\n'
@@ -950,6 +955,96 @@ sed -i -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
 echo boot-59 > "$T/bootid"; NOWDATE=2026-02-15 NOWHHMM=12:11 run boot >/dev/null
 chk "$(sed -n 's/^in_progress //p' "$T/state/fields")/$(ha .in_progress)" "0/false" "20l-15: the boot ends in_progress (post_update empty)"
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-15: a restart block after the boot"; fail=1; }
+# 20l-17: the restart decision for the hooks (TSX_UPDATE_RESTART, "Board hooks"): a shell variable, never
+# exported, set before each hook call; the post hook also gets 1 when apk changed a package that needs a
+# restart although the check did not list it (the safety net), and the restart follows then
+RL="$T/restart.log"; export TSX_FAKE_RESTART_LOG=$RL
+rl() { tr '\n' ',' < "$RL" 2>/dev/null | sed 's/,$//'; }
+conf manual on
+# a package that needs no restart: 0 for both hooks, no restart
+reset_state 62; rm -f "$PU" "$HOOK" "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:00 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: libfoo: the decision 0 for both hooks, a shell variable"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: restarted for libfoo"; fail=1; }
+chk "$(pu_state)/$(sed -n 's/^restart_required //p' "$T/state/fields")" "/0" "20l-17: libfoo: nothing open, no restart required"
+# a package that needs a restart: 1 for both hooks, the restart
+reset_state 63; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:10 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-17: the board package: the decision 1 for both hooks"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart for the board package"; fail=1; }
+# a value from the environment is never used (and the hooks never see it exported)
+reset_state 64; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_UPDATE_RESTART=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:20 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: TSX_UPDATE_RESTART=1 in the environment: not used"
+reset_state 65; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:21 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-17: TSX_UPDATE_RESTART=0 in the environment: not used"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart with TSX_UPDATE_RESTART=0 in the environment"; fail=1; }
+# the safety net: only libfoo is listed, but apk upgrades musl too: the post hook gets 1, then the restart
+reset_state 66; rm -f "$RL"; : > "$T/tsx-autoupdate.log"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:30 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: the safety net: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: the safety net: no restart"; fail=1; }
+grep -q 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (musl' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-17: the safety net: no log line"; fail=1; }
+chk "$(pu_state)/$(sed -n 's/^restart_required //p' "$T/state/fields")" "/1" "20l-17: the safety net: restart required"
+# the safety net with AUTO_RESTART=off: the step with 1, restart required, no restart
+reset_state 67; rm -f "$RL"; conf manual off
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:40 run now >/dev/null
+chk "$(rl)/$(ha .restart_required)" "pre 0 shell,post 1 shell/true" "20l-17: the safety net, AUTO_RESTART=off: restart required"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: the safety net restarted with AUTO_RESTART=off"; fail=1; }
+conf manual on
+# the safety net, the step fails (1, then 21): no restart, retry / hold as before
+for prc in 1 21; do
+	reset_state 68; rm -f "$RL"
+	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+	TSX_FAKE_POST_UPDATE_RC=$prc NOWDATE=2026-02-16 NOWHHMM=12:50 run now >/dev/null
+	want="retry 1"; [ $prc = 1 ] || want="hold $prc"
+	chk "$(rl)/$(pu_state)" "pre 0 shell,post 1 shell/$want" "20l-17: the safety net, the step fails with $prc"
+	grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: the safety net restarted after the step failed with $prc"; fail=1; }
+done
+# the safety net after a failed apk upgrade: the step gets 1, no restart (as every failed upgrade)
+reset_state 69; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 APK_UPGRADE_RC=3 NOWDATE=2026-02-16 NOWHHMM=13:00 run now >/dev/null
+chk "$(rl)/$(jf "$T/run/update.json" .last_result)" "pre 0 shell,post 1 shell/apk upgrade rc=3" "20l-17: a failed upgrade that changed musl: the step gets 1"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: restarted after a failed upgrade"; fail=1; }
+# a failed upgrade that changed nothing that needs a restart: 0
+reset_state 70; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 APK_UPGRADE_RC=3 NOWDATE=2026-02-16 NOWHHMM=13:05 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: a failed plain upgrade: 0 for both hooks"
+# an empty apk info -v after the upgrade counts as a change that needs a restart
+reset_state 71; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; : > "$T/info.empty.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:10 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: an empty apk info -v: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after an empty apk info -v"; fail=1; }
+rm -f "$T/info.empty"
+# retry 1 open and a package that needs no restart pending: 1 for both hooks (the full step), the restart
+reset_state 72; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-16 NOWHHMM=13:20 run now >/dev/null
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; reset_calls; rm -f "$RL"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:21 run now >/dev/null
+chk "$(rl)/$(pu_state)" "pre 1 shell,post 1 shell/" "20l-17: retry 1 with libfoo pending: 1 for both hooks"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: retry 1 with libfoo: no restart"; fail=1; }
+# a new try with nothing pending, and post-update by hand: 1, also with 0 in the environment
+reset_state 73; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-16 NOWHHMM=13:30 run now >/dev/null
+: > "$T/sim.txt"; rm -f "$RL"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:31 run now >/dev/null
+chk "$(rl)" "post 1 shell" "20l-17: the new try with nothing pending: 1"
+rm -f "$RL"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:32 run post-update >/dev/null 2>&1
+chk "$(rl)" "post 1 shell" "20l-17: post-update by hand: 1 (0 in the environment is not used)"
+unset TSX_FAKE_RESTART_LOG
 unset TSX_FAKE_PRE_UPDATE TSX_FAKE_PRE_UPDATE_PEEK TSX_FAKE_POST_UPDATE TSX_FAKE_POST_UPDATE_FIELDS
 reset_state 45
 # 20l-16: a board without the hook keeps its old behaviour: the boot leaves in_progress as it is
@@ -958,6 +1053,16 @@ sed -i -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
 echo boot-60 > "$T/bootid"; NOWDATE=2026-02-15 NOWHHMM=12:21 run boot >/dev/null
 chk "$(sed -n 's/^in_progress //p' "$T/state/fields")" "1" "20l-16: no hook: the boot does not touch in_progress"
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-16: no hook: a restart-block file"; fail=1; }
+reset_state 61
+# 20l-16b: a board without hooks: no compare of the installed packages (one apk info -v after the upgrade,
+# as before), and a package that apk changed but the check did not list gives no restart (as before)
+conf manual on
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+NOWDATE=2026-02-16 NOWHHMM=14:00 run check >/dev/null; reset_calls; : > "$T/tsx-autoupdate.log"
+NOWDATE=2026-02-16 NOWHHMM=14:01 run now >/dev/null
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-16b: no hook: restarted for an unlisted musl"; fail=1; }
+chk "$(sed -n '/^APK upgrade$/,$p' "$T/apk.calls" | grep -c '^APK info -v$')/$(sed -n '1,/^APK upgrade$/p' "$T/apk.calls" | grep -c '^APK info -v$')" "1/1" "20l-16b: no hook: apk info -v once before (the check) and once after the upgrade"
+grep -q 'restart decision' "$T/tsx-autoupdate.log" && { echo "FAIL: 20l-16b: no hook: a restart decision log line"; fail=1; }
 reset_state 61
 
 # 20m: STOP holds of an owner outside tsx-autoupdate (stop-hold set/clear/list). The hold stops every install and

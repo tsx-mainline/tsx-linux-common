@@ -49,7 +49,7 @@ The service `tsx-autoupdate` adds a line to `/etc/crontabs/root`. `crond` runs `
 1. It runs `apk update` and `apk upgrade --simulate`. The pending list holds the upgrades and the new packages (a new dependency of an upgraded package).
 2. In the mode `auto`, it installs only inside `WINDOW` and only while the screen is idle. In the mode `manual`, it stops here.
 3. After the install, it runs the board step `tsx_board_post_update`, if the board has one (see [Board hooks](#board-hooks)).
-4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail.
+4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail. On a board with a board hook, a package that `apk upgrade` changed or added, and that needs a restart although the check did not list it, also counts (see [The restart decision](#the-restart-decision)).
 
 If an earlier install left "restart required" and `AUTO_RESTART` is on later, the next run in the window with an idle screen restarts the panel.
 
@@ -107,8 +107,10 @@ A board can define two functions in `board.sh`. Both are optional. Without them,
 
 | Function | When it runs | Use |
 |---|---|---|
-| `tsx_board_pre_update` | After the check found packages, before `apk upgrade` | A board with A/B boot arms its boot slot, so that a bad upgrade falls back to the old system. |
-| `tsx_board_post_update` | After `apk upgrade`, before the restart | A board writes the new kernel into its boot partition. |
+| `tsx_board_pre_update` | After the check found packages, before `apk upgrade` | A board with A/B boot arms its boot slot when a restart follows, so that a bad upgrade falls back to the old system. |
+| `tsx_board_post_update` | After `apk upgrade`, before the restart | A board writes the new kernel into its boot partition when a restart follows. |
+
+Before each call, `tsx-autoupdate` sets the shell variable `TSX_UPDATE_RESTART`: `1` when a restart follows a good step, `0` when none follows. See [The restart decision](#the-restart-decision).
 
 `tsx-autoupdate` writes the output of both functions to the log. A plain `apk upgrade` runs neither function. On a board that has them, install the packages with `tsx-autoupdate` (or the Install button of Home Assistant).
 
@@ -142,7 +144,7 @@ The status file keeps the state in the field `post_update`:
 
 On a board with the function, each new boot ends a stale `in_progress` (no run survives a boot). A board without the function keeps the old behaviour.
 
-A new try with no pending package runs only `tsx_board_post_update`, not `tsx_board_pre_update`. So the function must be safe to run again alone, and it must prepare the restart itself (a board with A/B boot arms its slot in it). After a good new try, the state "restart required" applies, because the function can change what the next boot starts. If packages are pending, the new try is a full install, with both functions. Then a good function also sets "restart required", also when the packages of that install need no restart.
+A new try with no pending package runs only `tsx_board_post_update`, not `tsx_board_pre_update`, with `TSX_UPDATE_RESTART=1`. So the function must be safe to run again alone, and it must prepare the restart itself (a board with A/B boot arms its slot in it). After a good new try, the state "restart required" applies, because the function can change what the next boot starts. If packages are pending, the new try is a full install, with both functions. Then a good function also sets "restart required", also when the packages of that install need no restart.
 
 While the state is not empty, nothing asks for a restart. `restart_required` is false in `update-ha-state.json`, and Home Assistant shows this:
 
@@ -155,9 +157,27 @@ The notes name the step and the meaning of the status when the board gives them:
 
 `last_result` is `post-update hook rc=1` or `post-update hook rc=N (held)`. After a failed `apk upgrade` it also names that failure: `apk upgrade rc=3; post-update hook rc=1`. `tsx-autoupdate status` shows the line `board step` while the state is not empty.
 
-`tsx-autoupdate post-update` runs the function once, by hand. It shows the output on the terminal and in the log, and it never restarts the panel. After status 0 the state is empty and "restart required" is set: Install (`tsx-autoupdate now`) or `reboot` restarts the panel. After status 1 during a hold, the hold and the restart block stay. Use it after a hold, when the cause is clear, and after a plain `apk upgrade`.
+`tsx-autoupdate post-update` runs the function once, by hand, with `TSX_UPDATE_RESTART=1`. It shows the output on the terminal and in the log, and it never restarts the panel. After status 0 the state is empty and "restart required" is set: Install (`tsx-autoupdate now`) or `reboot` restarts the panel. After status 1 during a hold, the hold and the restart block stay. Use it after a hold, when the cause is clear, and after a plain `apk upgrade`.
 
 A board can also define `tsx_board_update_status`. It prints a line when the boot state of the board does not match the installed packages (for example a kernel from a plain `apk upgrade`). `tsx-autoupdate status` shows it as the line `boot`.
+
+### The restart decision
+
+`tsx-autoupdate` tells the board functions if a restart follows the install. Before each call it sets the shell variable `TSX_UPDATE_RESTART` to `1` or `0`. The variable is never exported. A value from the environment is dropped when `tsx-autoupdate` starts. So a board can tell the decision from an exported value: the board of the UC-P10 counts an exported value, or no value (an older `tsx-autoupdate`), as `1`.
+
+| Call | `TSX_UPDATE_RESTART` |
+|---|---|
+| `tsx_board_pre_update` | `1` when a pending package needs a restart (the restart rule), or when the board step of an earlier install is not done (`owed`, `retry 1`). Else `0`. |
+| `tsx_board_post_update` after `apk upgrade` | The value of the pre hook. Or `1` when `apk upgrade` changed or added a package that needs a restart although the check did not list it (for example, the index changed between the check and the install). `tsx-autoupdate` compares `apk info -v` before and after `apk upgrade`. An empty list after it counts as such a change. |
+| `tsx_board_post_update` in a new try with nothing pending, and in `tsx-autoupdate post-update` | Always `1`. |
+
+So the post hook never gets `0` when the pre hook got `1`. A board that does its work only at `1` finishes in the post hook what it started in the pre hook.
+
+With `1` after an unlisted package (the safety net), the restart follows a good step, as for a listed package: `restart_required` is set, and the panel restarts when `AUTO_RESTART` and the window allow it. A failed step stops the restart as always (`retry 1` or `hold N`). After a failed `apk upgrade` the panel does not restart, as before.
+
+With `0`, a board with A/B boot (the UC-P10, `docs/boot-control.md` of uc-pxx-linux) arms nothing and writes no boot partition: the install is a plain `apk upgrade`, as on a plain Alpine system, and the unit does not restart.
+
+The compare of the installed packages runs only on a board with a board hook. A board without hooks keeps the decision of the check alone, as before.
 
 ### One run at a time
 

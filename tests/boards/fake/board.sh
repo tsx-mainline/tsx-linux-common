@@ -82,11 +82,23 @@ tsx_board_ledbar_map() {
 	esac
 }
 
+# tsx_fake_restart_log HOOK: with TSX_FAKE_RESTART_LOG (a file), each hook
+# writes one line "HOOK VALUE KIND": the restart decision TSX_UPDATE_RESTART
+# that tsx-autoupdate set ("unset" when none) and whether it is exported
+# ("exported") or a shell variable ("shell"). The fake board itself ignores
+# the decision (as a board without A/B boot may).
+tsx_fake_restart_log() {
+	[ -n "${TSX_FAKE_RESTART_LOG:-}" ] || return 0
+	case $(export -p 2>/dev/null) in *TSX_UPDATE_RESTART=*) _fb_k=exported;; *) _fb_k=shell;; esac
+	echo "$1 ${TSX_UPDATE_RESTART-unset} $_fb_k" >> "$TSX_FAKE_RESTART_LOG"
+}
+
 # tsx_board_pre_update: the optional hook that tsx-autoupdate runs before an
 # install. The fake board has it only when a test asks for it.
 if [ -n "${TSX_FAKE_PRE_UPDATE:-}" ]; then
 	tsx_board_pre_update() {
 		grep -c '^APK upgrade$' "${TSX_FAKE_PRE_UPDATE_PEEK:-/dev/null}" >> "$TSX_FAKE_PRE_UPDATE" || :
+		tsx_fake_restart_log pre
 		return "${TSX_FAKE_PRE_UPDATE_RC:-0}"
 	}
 fi
@@ -99,6 +111,7 @@ if [ -n "${TSX_FAKE_POST_UPDATE:-}" ]; then
 		_fb_p=$(sed -n 's/^in_progress //p' "${TSX_FAKE_POST_UPDATE_FIELDS:-/dev/null}" 2>/dev/null)
 		[ -z "${TSX_FAKE_POST_UPDATE_SLEEP:-}" ] || sleep "$TSX_FAKE_POST_UPDATE_SLEEP"
 		echo "$_fb_n ${_fb_p:-?}" >> "$TSX_FAKE_POST_UPDATE"
+		tsx_fake_restart_log post
 		echo "fake post-update hook rc=${TSX_FAKE_POST_UPDATE_RC:-0}"
 		return "${TSX_FAKE_POST_UPDATE_RC:-0}"
 	}
