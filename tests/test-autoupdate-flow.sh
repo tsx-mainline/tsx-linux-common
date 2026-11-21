@@ -66,9 +66,13 @@ case "\$1 \${2:-}" in
 	# what apk installs although the simulation did not list it (also after a failed upgrade)
 	if [ -f "$T/musl.next" ]; then mv "$T/musl.next" "$T/musl.ver"; fi
 	if [ -f "$T/info.empty.next" ]; then mv "$T/info.empty.next" "$T/info.empty"; fi
+	if [ -f "$T/libfoo.next" ]; then mv "$T/libfoo.next" "$T/libfoo.ver"; fi
+	if [ -f "$T/extra.next" ]; then mv "$T/extra.next" "$T/extra.txt"; fi
 	exit "\${APK_UPGRADE_RC:-0}";;
 "info -v") [ -f "$T/info.empty" ] && exit 0
-	printf 'libfoo-%s-r0\nmusl-%s-r0\ntsx-base-%s-r0\n' "\${LIBFOO_INSTALLED:-1.0.0}" "\$(cat "$T/musl.ver" 2>/dev/null || echo 1.2.5)" "\$(cat "$T/base.ver")"
+	printf 'libfoo-%s-r0\nmusl-%s-r0\ntsx-base-%s-r0\n' "\$(cat "$T/libfoo.ver" 2>/dev/null || echo "\${LIBFOO_INSTALLED:-1.0.0}")" "\$(cat "$T/musl.ver" 2>/dev/null || echo 1.2.5)" "\$(cat "$T/base.ver")"
+	# extra.txt: more installed lines (a test removes one by an empty extra.next)
+	cat "$T/extra.txt" 2>/dev/null
 	# the board package and one of its subpackages (a digit must follow the name)
 	# BOARDPKG names the board package (a test of TSX_PKG_PREFIX sets it)
 	[ -f "$T/board.ver" ] && printf '%s-%s-r2\n%s-ha-9.9.9-r0\n' "\${BOARDPKG:-tsx-fake-board}" "\$(cat "$T/board.ver")" "\${BOARDPKG:-tsx-fake-board}"
@@ -440,7 +444,7 @@ printf 'ENABLED=1\nWINDOW=03:00-05:00\nREBOOT=auto\n' > "$T/autoupdate.conf"
 reset_state() {  # a panel that booted with the board 0.3.5, nothing pending
 	rm -rf "$T/state" "$T/run" "$T/state/reboot-marker"; : > "$T/sim.txt"; : > "$T/update.txt"
 	echo 0.3.5 > "$T/board.ver"; rm -f "$T/board.next"; echo 0.3.5 > "$T/base.ver"
-	rm -f "$T/musl.ver" "$T/musl.next" "$T/info.empty" "$T/info.empty.next"
+	rm -f "$T/musl.ver" "$T/musl.next" "$T/info.empty" "$T/info.empty.next" "$T/libfoo.ver" "$T/libfoo.next" "$T/extra.txt" "$T/extra.next"
 	echo "boot-$1" > "$T/bootid"; echo blank > "$T/idled"; reset_calls
 }
 SIM_BOARD='(1/2) Upgrading tsx-fake-board (0.3.5-r2 -> 0.3.6-r0)\n(2/2) Upgrading tsx-base (0.3.5-r0 -> 0.3.6-r0)\n'
@@ -968,6 +972,17 @@ TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:00 run now >/dev/null
 chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: libfoo: the decision 0 for both hooks, a shell variable"
 grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: restarted for libfoo"; fail=1; }
 chk "$(pu_state)/$(sed -n 's/^restart_required //p' "$T/state/fields")" "/0" "20l-17: libfoo: nothing open, no restart required"
+# libfoo listed and installed (its line of apk info -v changes): still 0, no restart
+reset_state 62; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.1 > "$T/libfoo.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:05 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-17: libfoo changes as listed: 0 for both hooks, no restart"
+# apk removes a package that needs a restart (an unlisted linux-firmware subpackage): the post hook gets 1
+reset_state 62; rm -f "$RL"; printf 'linux-firmware-brcm-20261101-r0\n' > "$T/extra.txt"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; : > "$T/extra.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:06 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: a removed linux-firmware package: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after the removal of a restart-class package"; fail=1; }
 # a package that needs a restart: 1 for both hooks, the restart
 reset_state 63; rm -f "$RL"
 printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"

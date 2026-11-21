@@ -16,8 +16,8 @@
 # upgrade changed or added the kernel, musl, openrc or busybox, or a tsx-*
 # package or a package of the board prefix (the services and shared code of
 # the panel). The check decides it from the pending packages. On a board
-# with a board hook, such a package that apk changed or added although the
-# check did not list it also counts (see "Board hooks"). With AUTO_RESTART=on
+# with a board hook, such a package that apk changed, added or removed
+# although the check did not list it also counts (see "Board hooks"). With AUTO_RESTART=on
 # the panel restarts right after the install. An automatic install restarts
 # only inside the window, and an install from Home Assistant also outside it.
 # A failed board step after the install (see "Board hooks") stops the restart.
@@ -93,8 +93,8 @@
 #   names for the text: TSX_POST_UPDATE_STEP, tsx_board_post_update_meaning N,
 #   and tsx_board_update_status for the status.
 #   The restart decision for the hooks: before each hook call, tsx-autoupdate
-#   sets the shell variable TSX_UPDATE_RESTART to 1 when a restart follows a
-#   good step, else to 0. It is never exported, and a value from the
+#   sets the shell variable TSX_UPDATE_RESTART to 1 when the install needs a
+#   restart (it follows a good step), else to 0. It is never exported, and a value from the
 #   environment is dropped at the start (so a board can tell an exported
 #   value, which does not count, from the decision). A board may skip its
 #   work at 0 (a board with A/B boot then arms nothing and writes no boot
@@ -102,9 +102,9 @@
 #     tsx_board_pre_update   1 when a pending package needs a restart (the
 #                            restart rule) or the board step of an earlier
 #                            install is not done ("owed", "retry 1"), else 0.
-#     tsx_board_post_update  the value of the pre hook, or 1 when apk changed
-#                            or added a package that needs a restart although
-#                            the check did not list it. tsx-autoupdate compares
+#     tsx_board_post_update  the value of the pre hook, or 1 when apk changed,
+#                            added or removed a package that needs a restart
+#                            although the check did not list it. tsx-autoupdate compares
 #                            apk info -v before and after apk upgrade (an empty
 #                            list after it counts as such a change). The
 #                            restart then follows a good step, as for a listed
@@ -325,12 +325,13 @@ needs_reboot() {  # needs_reboot "pkg1 pkg2 ..." -> exit 0 if any needs a reboot
 }
 
 # changed_names_to VAR BEFORE AFTER: VAR gets the names of the packages
-# (one on each line) whose line "name-version-rN" of `apk info -v` is in the
-# text AFTER but not in BEFORE: an upgraded, downgraded or new package. A
-# removed package is not in the list (as in the pending list of the check).
+# (one on each line) whose line "name-version-rN" of `apk info -v` is in only
+# one of the two texts: an upgraded, downgraded, new or removed package. (A
+# package that apk replaces with the same version has the same line and is
+# not in the list.)
 changed_names_to() {
 	_cn_v=$({ printf '%s\n' "$2" | sed 's/^/0 /'; printf '%s\n' "$3" | sed 's/^/1 /'; } |
-		awk '$1 == "0" { seen[$2] = 1; next } NF == 2 && !($2 in seen) { n = $2; sub(/-[^-]+-r[0-9]+$/, "", n); print n }')
+		awk 'NF == 2 { k[$2] = k[$2] $1 } END { for (l in k) if (k[l] == "0" || k[l] == "1") { n = l; sub(/-[^-]+-r[0-9]+$/, "", n); print n } }')
 	eval "$1=\$_cn_v"
 }
 
@@ -1065,8 +1066,8 @@ do_install() {
 	apk upgrade ${APK_FORCE:-} >>"$LOG" 2>&1 8>&-; rc=$?
 	[ $rc -eq 0 ] || log "apk upgrade FAILED rc=$rc"
 	iv=$(apk info -v --no-network 2>/dev/null)
-	# The safety net (only on a board with a hook): apk may change or add a
-	# package that needs a restart although the check did not list it (an
+	# The safety net (only on a board with a hook): apk may change, add or
+	# remove a package that needs a restart although the check did not list it (an
 	# index that changed between the check and the upgrade). Then the restart
 	# follows too, and the board step before it gets the decision 1 (a board
 	# with A/B boot arms its slot then, before any restart). An empty list

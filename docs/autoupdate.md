@@ -49,7 +49,7 @@ The service `tsx-autoupdate` adds a line to `/etc/crontabs/root`. `crond` runs `
 1. It runs `apk update` and `apk upgrade --simulate`. The pending list holds the upgrades and the new packages (a new dependency of an upgraded package).
 2. In the mode `auto`, it installs only inside `WINDOW` and only while the screen is idle. In the mode `manual`, it stops here.
 3. After the install, it runs the board step `tsx_board_post_update`, if the board has one (see [Board hooks](#board-hooks)).
-4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail. On a board with a board hook, a package that `apk upgrade` changed or added, and that needs a restart although the check did not list it, also counts (see [The restart decision](#the-restart-decision)).
+4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail. On a board with a board hook, a package that `apk upgrade` changed, added or removed, and that needs a restart although the check did not list it, also counts (see [The restart decision](#the-restart-decision)).
 
 If an earlier install left "restart required" and `AUTO_RESTART` is on later, the next run in the window with an idle screen restarts the panel.
 
@@ -163,12 +163,12 @@ A board can also define `tsx_board_update_status`. It prints a line when the boo
 
 ### The restart decision
 
-`tsx-autoupdate` tells the board functions if a restart follows the install. Before each call it sets the shell variable `TSX_UPDATE_RESTART` to `1` or `0`. The variable is never exported. A value from the environment is dropped when `tsx-autoupdate` starts. So a board can tell the decision from an exported value: the board of the UC-P10 counts an exported value, or no value (an older `tsx-autoupdate`), as `1`.
+`tsx-autoupdate` tells the board functions if the install needs a restart. Before each call it sets the shell variable `TSX_UPDATE_RESTART` to `1` or `0`. With `1` the restart follows a good step, when `AUTO_RESTART` and the window allow it (else "restart required" stays). The variable is never exported. A value from the environment is dropped when `tsx-autoupdate` starts. So a board can tell the decision from an exported value: the board of the UC-P10 counts an exported value, or no value (an older `tsx-autoupdate`), as `1`.
 
 | Call | `TSX_UPDATE_RESTART` |
 |---|---|
 | `tsx_board_pre_update` | `1` when a pending package needs a restart (the restart rule), or when the board step of an earlier install is not done (`owed`, `retry 1`). Else `0`. |
-| `tsx_board_post_update` after `apk upgrade` | The value of the pre hook. Or `1` when `apk upgrade` changed or added a package that needs a restart although the check did not list it (for example, the index changed between the check and the install). `tsx-autoupdate` compares `apk info -v` before and after `apk upgrade`. An empty list after it counts as such a change. |
+| `tsx_board_post_update` after `apk upgrade` | The value of the pre hook. Or `1` when `apk upgrade` changed, added or removed a package that needs a restart although the check did not list it (for example, the index changed between the check and the install). `tsx-autoupdate` compares `apk info -v` before and after `apk upgrade`: a line in only one of the two lists is a change (a package that apk replaces with the same version is not seen). An empty list after it counts as such a change. |
 | `tsx_board_post_update` in a new try with nothing pending, and in `tsx-autoupdate post-update` | Always `1`. |
 
 So the post hook never gets `0` when the pre hook got `1`. A board that does its work only at `1` finishes in the post hook what it started in the pre hook.
