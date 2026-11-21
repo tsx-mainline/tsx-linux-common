@@ -110,7 +110,7 @@ A board can define two functions in `board.sh`. Both are optional. Without them,
 | `tsx_board_pre_update` | After the check found packages, before `apk upgrade` | A board with A/B boot arms its boot slot when a restart follows, so that a bad upgrade falls back to the old system. |
 | `tsx_board_post_update` | After `apk upgrade`, before the restart | A board writes the new kernel into its boot partition when a restart follows. |
 
-Before each call, `tsx-autoupdate` sets the shell variable `TSX_UPDATE_RESTART`: `1` when a restart follows a good step, `0` when none follows. See [The restart decision](#the-restart-decision).
+Before each call, `tsx-autoupdate` sets the shell variable `TSX_UPDATE_RESTART`: `1` when the install needs a restart (it follows a good step), `0` when it needs none. See [The restart decision](#the-restart-decision).
 
 `tsx-autoupdate` writes the output of both functions to the log. A plain `apk upgrade` runs neither function. On a board that has them, install the packages with `tsx-autoupdate` (or the Install button of Home Assistant).
 

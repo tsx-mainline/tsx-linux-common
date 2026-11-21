@@ -983,6 +983,12 @@ printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; : > "$T/ext
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:06 run now >/dev/null
 chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: a removed linux-firmware package: the post hook gets 1"
 grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after the removal of a restart-class package"; fail=1; }
+# apk adds an unlisted new package that needs a restart (tsx-foo): the post hook gets 1
+reset_state 62; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; printf 'tsx-foo-0.1.0-r0\n' > "$T/extra.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:07 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: an unlisted new tsx-foo: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after an unlisted new tsx-foo"; fail=1; }
 # a package that needs a restart: 1 for both hooks, the restart
 reset_state 63; rm -f "$RL"
 printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
