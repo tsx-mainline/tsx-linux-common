@@ -93,6 +93,12 @@ tsx_fake_restart_log() {
 	echo "$1 ${TSX_UPDATE_RESTART-unset} $_fb_k" >> "$TSX_FAKE_RESTART_LOG"
 }
 
+# tsx_board_install_check: the optional read-only check before an install
+# (TSX_FAKE_INSTALL_CHECK = its exit status). Only when a test asks for it.
+if [ -n "${TSX_FAKE_INSTALL_CHECK:-}" ]; then
+	tsx_board_install_check() { echo "fake install check rc=$TSX_FAKE_INSTALL_CHECK"; return "$TSX_FAKE_INSTALL_CHECK"; }
+fi
+
 # tsx_board_pre_update: the optional hook that tsx-autoupdate runs before an
 # install. The fake board has it only when a test asks for it.
 if [ -n "${TSX_FAKE_PRE_UPDATE:-}" ]; then

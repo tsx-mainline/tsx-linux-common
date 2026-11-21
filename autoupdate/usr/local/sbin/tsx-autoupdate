@@ -68,7 +68,12 @@
 #                              a STOP hold of a program outside tsx-autoupdate
 #                              (see "STOP holds")
 #
-# Board hooks: board.sh can define two optional functions.
+# Board hooks: board.sh can define these optional functions.
+#   tsx_board_install_check  runs first (before the restart class by files and
+#                          before tsx_board_pre_update). Read only. A non-zero
+#                          status stops the install: nothing is fetched or
+#                          written (a board with A/B boot refuses a boot of
+#                          the other slot here).
 #   tsx_board_pre_update   runs before apk upgrade. A non-zero status stops
 #                          the install. Nothing has changed then.
 #   tsx_board_post_update  runs after apk upgrade and before the restart, for
@@ -88,8 +93,8 @@
 #                          started, the step did not end), "retry 1" or
 #                          "hold N". A board without the function never sets
 #                          it. A plain `apk upgrade` runs neither hook.
-#   On such a board, $RUN/restart-block ("busy" or "hold N") stops the
-#   restart of tsx-panelctl reboot (the Restart button). Optional board
+#   On such a board, $RUN/restart-block ("busy", "hold N", "hold retry 1" or
+#   "hold owed") stops the restart of tsx-panelctl reboot (the Restart button). Optional board
 #   names for the text: TSX_POST_UPDATE_STEP, tsx_board_post_update_meaning N,
 #   and tsx_board_update_status for the status.
 #   The restart decision for the hooks: before each hook call, tsx-autoupdate
@@ -114,6 +119,16 @@
 #     tsx-autoupdate post-update: always 1.
 #   The compare runs only on a board with a hook. A board without hooks
 #   keeps the decision of the check alone.
+#   The restart class by files (a board with a hook that sets
+#   TSX_RESTART_BY_FILES=on): before the pre hook, when the name rule gives no
+#   restart, tsx-autoupdate fetches the pending packages (apk fetch, into
+#   $STATE/fetch, removed after) and runs tsx-restart-class, which compares
+#   their file lists and install scripts with the boot path of the running
+#   system (init, OpenRC, the sysinit and boot services and the board's
+#   TSX_BOOT_PATH_SERVICES, their programs and libraries, the modules, the
+#   firmware, fstab). A match, a failed fetch or any error gives the
+#   decision 1 for the whole install. The safety net then also counts every
+#   package that apk changed but that was not pending (not inspected).
 #
 # STOP holds: a program outside tsx-autoupdate (the OWNER, for example the
 # step 2 of uc-pxx, owner "step2") can stop every install and restart until a
@@ -220,6 +235,9 @@ _cs=${TSX_CONF_SH:-/usr/local/lib/tsx/conf.sh}   # tsx-base. A checkout has it i
 [ -r "$_cs" ] || _cs=$(dirname "$0")/../../../../base/usr/local/lib/tsx/conf.sh
 . "$_cs"
 
+# The classifier of the restart class by files (see "Board hooks"). A checkout has it in libexec/.
+RESTART_CLASS=${TSX_RESTART_CLASS:-/usr/local/libexec/tsx/tsx-restart-class}
+[ -x "$RESTART_CLASS" ] || RESTART_CLASS=$(dirname "$0")/../libexec/tsx/tsx-restart-class
 CONF=${TSX_AUTOUPDATE_CONF:-/etc/tsx/autoupdate.conf}
 RUN=${TSX_RUN_DIR:-/run/tsx}
 OVERRIDE=${TSX_AUTOUPDATE_OVERRIDE:-$RUN/autoupdate.conf}
@@ -333,6 +351,35 @@ changed_names_to() {
 	_cn_v=$({ printf '%s\n' "$2" | sed 's/^/0 /'; printf '%s\n' "$3" | sed 's/^/1 /'; } |
 		awk 'NF == 2 { k[$2] = k[$2] $1 } END { for (l in k) if (k[l] == "0" || k[l] == "1") { n = l; sub(/-[^-]+-r[0-9]+$/, "", n); print n } }')
 	eval "$1=\$_cn_v"
+}
+
+# restart_by_files PENDING_LIST: the restart class by files (see "Board
+# hooks"). PENDING_LIST is the field pending_list ("name (old -> new); ...").
+# It sets RBF to 1 (a package of the restart class, or any failure) or 0, and
+# RBF_NAMES to the inspected names. The fetch writes only $STATE/fetch.
+RBF=1 RBF_NAMES=
+restart_by_files() {
+	RBF=1
+	pairs=$(printf '%s\n' "$1" | tr ';' '\n' | sed -n 's/^ *\([^ ]*\) (.* -> \([^)]*\)) *$/\1=\2/p')
+	RBF_NAMES=$(printf '%s\n' "$pairs" | sed 's/=.*//')
+	[ -n "$pairs" ] || { log "restart class by files: no pending list: decision 1"; return 0; }
+	fd=$STATE/fetch
+	rm -rf "$fd"; mkdir -p "$fd" || { log "restart class by files: cannot make $fd: decision 1"; return 0; }
+	# shellcheck disable=SC2086
+	apk fetch --no-logfile ${APK_FORCE:-} -o "$fd" $RBF_NAMES >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
+	if [ $frc -ne 0 ]; then
+		log "restart class by files: apk fetch FAILED rc=$frc: decision 1"
+	elif [ ! -x "$RESTART_CLASS" ]; then
+		log "restart class by files: no $RESTART_CLASS: decision 1"
+	else
+		# shellcheck disable=SC2086
+		out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" decide "$fd" $pairs 2>&1 8>&- 9>&-)
+		printf '%s\n' "$out" | sed 's/^/restart class by files: /' >>"$LOG"
+		case $NL$out$NL in *"${NL}decision 0$NL"*) RBF=0;; esac
+		log "restart class by files: decision $RBF"
+	fi
+	rm -rf "$fd"
+	return 0
 }
 
 # ---- status file (flat key/value. Both JSON files are generated from it) --
@@ -570,7 +617,9 @@ write_status() { compute_view; write_update_json_body; write_ha_json_body; write
 # from Home Assistant or the panel must wait. "hold stop OWNER" (and a line
 # "reason TEXT") while a STOP hold is set, on every board. "busy" while an
 # install with the board step runs (tsx-panelctl also checks that a run holds
-# the lock), "hold N" while a failed board step waits for a person. Without a
+# the lock), "hold N" while a failed board step waits for a person, and
+# "hold retry 1" or "hold owed" while the board step is not done and the
+# next install runs it again (owner 2026-11-20: no restart before it is done). Without a
 # STOP hold, only a board with tsx_board_post_update writes the file: on the
 # other boards there is none.
 #
@@ -604,6 +653,11 @@ write_restart_block_now() {
 	hold*) printf '%s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block";;
 	*)
 		if [ "$rb_ip" = 1 ]; then printf 'busy\n' > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
+		elif [ -n "$rb_pu" ]; then
+			# "owed" or "retry 1": the step is not done, so a restart may boot a
+			# state that the step did not prepare (slot A not armed). Every
+			# tsx-panelctl blocks a first line "hold ...".
+			printf 'hold %s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
 		else rm -f "$RUN/restart-block"; fi;;
 	esac
 	return 0
@@ -1039,6 +1093,28 @@ do_install() {
 	# earlier install is not done (a good step then sets "restart required").
 	hooks=0
 	{ have_pre_hook || have_post_hook; } && hooks=1
+	# The read-only check of the board comes before anything is fetched.
+	if command -v tsx_board_install_check >/dev/null 2>&1; then
+		tsx_board_install_check >>"$LOG" 2>&1 8>&-; crc=$?
+		if [ $crc -ne 0 ]; then
+			log "install: ABORTED, tsx_board_install_check failed rc=$crc. Nothing was fetched or changed"
+			set_fields "$f" last_result="install check rc=$crc"; write_status
+			return 0
+		fi
+	fi
+	# If only the repositories of this project are unavailable, install what the others offer.
+	[ -n "$di_rw" ] && APK_FORCE=--force-missing-repositories
+	# The restart class by files (only a board with a hook that opts in): the
+	# pending packages that the name rule does not count are inspected.
+	byfiles=0 RBF_NAMES=
+	if [ $hooks = 1 ] && [ "${TSX_RESTART_BY_FILES:-off}" = on ]; then
+		byfiles=1
+		if [ "$need_rb" != 1 ] && [ -z "$di_pu" ]; then
+			fget di_pl "$f" pending_list
+			restart_by_files "$di_pl"
+			[ "$RBF" = 1 ] && need_rb=1
+		fi
+	fi
 	hk_rb=0; [ "$need_rb" = 1 ] && hk_rb=1; [ -n "$di_pu" ] && hk_rb=1
 	# The board hook runs before the first change. A board with A/B boot arms
 	# its boot slot here when a restart follows, so that a bad upgrade falls
@@ -1057,8 +1133,6 @@ do_install() {
 	# (only on a board with a hook).
 	iv0=
 	[ $hooks = 1 ] && iv0=$(apk info -v --no-network 2>/dev/null)
-	# If only the repositories of this project are unavailable, install what the others offer.
-	[ -n "$di_rw" ] && APK_FORCE=--force-missing-repositories
 	# "owed" until the board step after apk upgrade ends, also across a power loss.
 	have_post_hook && set_fields "$f" post_update=owed
 	set_fields "$f" in_progress=1; write_status
@@ -1082,6 +1156,14 @@ do_install() {
 			if [ "$need_rb" != 1 ] && needs_reboot "$chg"; then
 				act_rb=1
 				log "install: apk changed a package that needs a restart, although the check listed none: restart decision 1 ($(printf '%s\n' "$chg" | tr '\n' ' '))"
+			elif [ "$need_rb" != 1 ] && [ $byfiles = 1 ]; then
+				# By files: a changed package that the rule did not inspect counts.
+				for n in $chg; do
+					case "$NL$RBF_NAMES$NL" in *"$NL$n$NL"*) continue;; esac
+					act_rb=1
+					log "install: apk changed $n, which the restart class by files did not inspect: restart decision 1"
+					break
+				done
 			fi
 		fi
 	fi

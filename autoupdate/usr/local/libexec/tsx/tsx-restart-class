@@ -1,0 +1,429 @@
+#!/usr/bin/python3 -I
+# tsx-restart-class: does an update touch the boot path? (docs/autoupdate.md
+# "The restart class by files"). tsx-autoupdate runs it before apk upgrade, on
+# a board that opts in (TSX_RESTART_BY_FILES=on in board.sh), for the pending
+# packages that the name rule (needs_reboot) does not already count.
+#
+#   tsx-restart-class [--root DIR] [--service NAME]... decide FETCHDIR NAME=VERSION...
+#   tsx-restart-class [--root DIR] [--service NAME]... boot-owners
+#                      (read only: the installed packages that own a file of
+#                      the boot path, one "NAME FILE" line each; for a person)
+#
+# FETCHDIR holds the packages that `apk fetch -o FETCHDIR` fetched (NAME-VERSION.apk).
+# For each NAME=VERSION it prints one line "NAME restart REASON" or "NAME plain",
+# and at the end "decision 1" (at least one package is of the restart class)
+# or "decision 0". Exit 0. Any error prints "error: ..." and "decision 1" (a
+# restart class when in doubt), exit 0 too. Exit 2: a usage error.
+#
+# The boot path is computed from the running system (the root, / on the
+# panel), read only:
+#   - /sbin/init, /etc/inittab and every program that inittab runs
+#   - OpenRC: /sbin/openrc, /sbin/openrc-run, /etc/rc.conf, /lib/rc, /usr/libexec/rc
+#   - every service in the sysinit and boot runlevels and every --service (the
+#     board names the services of the default runlevel that the boot-marking
+#     path needs): /etc/init.d/NAME, /etc/conf.d/NAME and the programs that the
+#     script names (an absolute path, or a word that is a program in PATH: on
+#     purpose more than it needs). A shell script that the boot path runs is
+#     read the same way; any script gives its interpreter.
+#   - /etc/fstab and the mount and fsck tools, the musl loader
+#   - the folders /lib/modules, /lib/firmware, /boot, /etc/runlevels/sysinit,
+#     /etc/runlevels/boot (every file under them)
+#   - the shared libraries of all these programs, transitively (DT_NEEDED and
+#     PT_INTERP of the ELF files, read here; no program runs)
+# A pending package is of the restart class when:
+#   - its installed version owns a file of the boot path (/lib/apk/db/installed:
+#     this also covers a new version that removes or renames that file), or
+#   - a file of the new version (the file list of the fetched .apk) is on the
+#     boot path or under one of its folders, or
+#   - the new version declares it: a file under usr/share/tsx/restart-class/, or
+#   - an install script of the new version (.pre-install, .post-install,
+#     .pre-upgrade, .post-upgrade, .trigger ...) names the boot setup
+#     (rc-update, /etc/runlevels, /etc/inittab, /etc/init.d, /lib/modules,
+#     /boot, mkinitfs), or
+#   - its .apk is missing, has another name or version, or cannot be read.
+# Paths are compared after the symlinks of the folders are resolved inside the
+# root (a /usr merge: /lib -> usr/lib).
+import os
+import re
+import struct
+import sys
+import tarfile
+
+ROOT = "/"
+PATH_DIRS = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+LIB_DIRS = ["/lib", "/usr/lib", "/usr/local/lib"]
+PREFIXES = ["/lib/modules", "/lib/firmware", "/usr/lib/modules", "/usr/lib/firmware", "/boot",
+            "/etc/runlevels/sysinit", "/etc/runlevels/boot", "/lib/rc", "/usr/libexec/rc"]
+FIXED = ["/sbin/init", "/etc/inittab", "/sbin/openrc", "/sbin/openrc-run", "/etc/rc.conf", "/etc/fstab",
+         "/sbin/mount", "/bin/mount", "/sbin/fsck", "/sbin/e2fsck", "/sbin/fsck.ext4", "/sbin/swapon",
+         "/sbin/modprobe", "/bin/sh"]
+SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade", ".pre-deinstall",
+                ".post-deinstall", ".trigger")
+SCRIPT_RE = re.compile(r"rc-update|/etc/runlevels|/etc/inittab|/etc/init\.d|/lib/modules|/boot\b|mkinitfs")
+MARKER = "usr/share/tsx/restart-class/"
+WORD_RE = re.compile(r"[A-Za-z0-9_./+-]+")
+MAX_SCRIPT = 1 << 20
+
+
+def host(p):
+    """the host path of the absolute path p inside ROOT"""
+    return os.path.join(ROOT, p.lstrip("/"))
+
+
+def resolve(p, depth=0):
+    """p (absolute, inside ROOT) with every symlink resolved inside ROOT"""
+    if depth > 40:
+        return p
+    parts = [x for x in p.split("/") if x and x != "."]
+    out = []
+    i = 0
+    while i < len(parts):
+        c = parts[i]
+        if c == "..":
+            if out:
+                out.pop()
+            i += 1
+            continue
+        cand = "/" + "/".join(out + [c])
+        hp = host(cand)
+        if os.path.islink(hp):
+            t = os.readlink(hp)
+            base = "" if t.startswith("/") else "/" + "/".join(out)
+            rest = "/".join(parts[i + 1:])
+            return resolve(base + "/" + t + ("/" + rest if rest else ""), depth + 1)
+        out.append(c)
+        i += 1
+    return "/" + "/".join(out)
+
+
+DIRCACHE = {}
+
+
+def resolve_member(p):
+    """an absolute path whose folder is resolved (the file itself may not exist)"""
+    d, b = os.path.split(p)
+    if d not in DIRCACHE:
+        DIRCACHE[d] = resolve(d)
+    return os.path.join(DIRCACHE[d], b)
+
+
+def is_file(p):
+    return os.path.isfile(host(p))
+
+
+def read_head(p, n):
+    try:
+        with open(host(p), "rb") as f:
+            return f.read(n)
+    except OSError:
+        return b""
+
+
+def elf_deps(p):
+    """the DT_NEEDED names and the PT_INTERP path of the ELF file p (read by seeks), or None"""
+    try:
+        with open(host(p), "rb") as f:
+            def at(off, n):
+                f.seek(off)
+                return f.read(n)
+            hd = at(0, 64)
+            if hd[:4] != b"\x7fELF" or len(hd) < 52:
+                return None
+            cls, enc = hd[4], hd[5]
+            e = "<" if enc == 1 else ">"
+            if cls == 2:
+                phoff, = struct.unpack_from(e + "Q", hd, 32)
+                phentsize, phnum = struct.unpack_from(e + "HH", hd, 54)
+                phfmt, dynfmt = e + "IIQQQQQQ", e + "qQ"
+            elif cls == 1:
+                phoff, = struct.unpack_from(e + "I", hd, 28)
+                phentsize, phnum = struct.unpack_from(e + "HH", hd, 42)
+                phfmt, dynfmt = e + "IIIIIIII", e + "iI"
+            else:
+                return None
+            phsz, dynsz = struct.calcsize(phfmt), struct.calcsize(dynfmt)
+            if phnum > 256 or phentsize < phsz:
+                return None
+            loads, dyn, interp = [], None, None
+            for k in range(phnum):
+                b = at(phoff + k * phentsize, phsz)
+                if len(b) < phsz:
+                    return None
+                h = struct.unpack(phfmt, b)
+                if cls == 2:
+                    ptype, off, vaddr, filesz = h[0], h[2], h[3], h[5]
+                else:
+                    ptype, off, vaddr, filesz = h[0], h[1], h[2], h[4]
+                if ptype == 1:
+                    loads.append((vaddr, off, filesz))
+                elif ptype == 2:
+                    dyn = (off, filesz)
+                elif ptype == 3:
+                    interp = at(off, min(filesz, 4096)).split(b"\0")[0].decode("ascii", "replace")
+            needed = []
+            if dyn:
+                raw = at(dyn[0], min(dyn[1], 1 << 20))
+                strtab, offs = None, []
+                for k in range(len(raw) // dynsz):
+                    tag, val = struct.unpack_from(dynfmt, raw, k * dynsz)
+                    if tag == 0:
+                        break
+                    if tag == 1:
+                        offs.append(val)
+                    elif tag == 5:
+                        strtab = val
+                if offs:
+                    if strtab is None:
+                        return None
+                    base = None
+                    for vaddr, off, filesz in loads:
+                        if vaddr <= strtab < vaddr + filesz:
+                            base = off + (strtab - vaddr)
+                    if base is None:
+                        return None
+                    for v in offs:
+                        s = at(base + v, 256).split(b"\0")[0].decode("ascii", "replace")
+                        if s:
+                            needed.append(s)
+            return needed, interp
+    except (OSError, struct.error):
+        return None
+
+
+def find_lib(name):
+    if "/" in name:
+        return name if is_file(name) else None
+    for d in LIB_DIRS:
+        p = d + "/" + name
+        if os.path.lexists(host(p)):
+            return p
+    return None
+
+
+def words(p):
+    """the program paths that the text file p names"""
+    try:
+        with open(host(p), "rb") as f:
+            text = f.read(MAX_SCRIPT).decode("utf-8", "replace")
+    except OSError:
+        return []
+    out = []
+    for w in WORD_RE.findall(text):
+        w = w.rstrip(".")
+        if w.startswith("/"):
+            out.append(w)
+        elif re.fullmatch(r"[a-z][a-z0-9._+-]+", w):
+            for d in PATH_DIRS:
+                c = d + "/" + w
+                if os.path.isfile(host(c)) and os.access(host(c), os.X_OK):
+                    out.append(c)
+                    break
+    return out
+
+
+def boot_path(services):
+    """the set of files (resolved paths) of the boot path, the resolved folders, and the services"""
+    files, todo = set(), []
+
+    def add(p):
+        if not p.startswith("/"):
+            return
+        for q in (p, resolve(p)):
+            if q not in files:
+                files.add(q)
+                todo.append(q)
+
+    for p in FIXED:
+        if os.path.lexists(host(p)):
+            add(p)
+    for lv in ("sysinit", "boot"):
+        d = host("/etc/runlevels/" + lv)
+        if os.path.isdir(d):
+            services = list(services) + sorted(os.listdir(d))
+    services = sorted(set(services))
+    for s in services:
+        for p in ("/etc/init.d/" + s, "/etc/conf.d/" + s):
+            if os.path.lexists(host(p)):
+                add(p)
+    for d in ("/lib", "/usr/lib"):
+        hd = host(d)
+        if os.path.isdir(hd):
+            for n in os.listdir(hd):
+                if n.startswith("ld-musl-"):
+                    add(d + "/" + n)
+    seen = set()
+    while todo:
+        p = todo.pop()
+        if p in seen or not is_file(p):
+            continue
+        seen.add(p)
+        head = read_head(p, 4)
+        if head == b"\x7fELF":
+            r = elf_deps(p)
+            if r is None:
+                raise RuntimeError("cannot read the ELF file %s" % p)
+            needed, interp = r
+            if interp:
+                add(interp)
+            for n in needed:
+                q = find_lib(n)
+                if q is None:
+                    # not installed: a package that adds it (at one of these
+                    # paths) counts as the boot path
+                    for d in LIB_DIRS:
+                        files.add(d + "/" + n)
+                        files.add(resolve_member(d + "/" + n))
+                else:
+                    add(q)
+        elif head[:2] == b"#!" or p.startswith("/etc/") or p.startswith("/lib/rc") or p.endswith(".sh"):
+            first = read_head(p, 256).split(b"\n")[0]
+            if first.startswith(b"#!"):
+                interp = first[2:].strip().split(b" ")[0].decode("ascii", "replace")
+                add(interp)
+                if interp.endswith("env"):
+                    for w in first[2:].split()[1:2]:
+                        for c in words_of(w.decode("ascii", "replace")):
+                            add(c)
+            for w in words(p):
+                add(w)
+    prefixes = set()
+    for d in PREFIXES:
+        prefixes.add(d)
+        prefixes.add(resolve(d))
+    return files, prefixes, services
+
+
+def words_of(w):
+    out = []
+    for d in PATH_DIRS:
+        c = d + "/" + w
+        if os.path.isfile(host(c)):
+            out.append(c)
+            break
+    return out
+
+
+def under(p, prefixes):
+    return any(p == d or p.startswith(d + "/") for d in prefixes)
+
+
+def owned_files(dbpath):
+    """package name -> the absolute paths of its installed files"""
+    owned, pkg, cur = {}, None, ""
+    with open(dbpath, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith("P:"):
+                pkg = line[2:]
+                owned.setdefault(pkg, [])
+                cur = ""
+            elif line.startswith("F:"):
+                cur = line[2:]
+            elif line.startswith("R:") and pkg is not None:
+                owned[pkg].append("/" + (cur + "/" if cur else "") + line[2:])
+    return owned
+
+
+def classify(path, name, version, files, prefixes):
+    """None (plain) or the reason why the fetched package is of the restart class"""
+    if not os.path.isfile(path):
+        return "no fetched package file"
+    info = {}
+    with tarfile.open(path, "r:gz", ignore_zeros=True) as t:
+        for m in t:
+            n = m.name
+            if n.startswith("./"):
+                n = n[2:]
+            if n == ".PKGINFO":
+                for line in t.extractfile(m).read().decode("utf-8", "replace").splitlines():
+                    if " = " in line:
+                        k, v = line.split(" = ", 1)
+                        info.setdefault(k, v)
+                continue
+            if n in SCRIPT_NAMES:
+                body = t.extractfile(m).read(MAX_SCRIPT).decode("utf-8", "replace")
+                hit = SCRIPT_RE.search(body)
+                if hit:
+                    return "its %s names %s" % (n, hit.group(0))
+                continue
+            if n.startswith(".") and "/" not in n:
+                continue
+            if m.isdir():
+                continue
+            if n.startswith(MARKER):
+                return "it declares itself (%s)" % n
+            a = "/" + n
+            r = resolve_member(a)
+            for q in (a, r):
+                if q in files or under(q, prefixes):
+                    return "its file %s is on the boot path" % a
+    if info.get("pkgname") != name or info.get("pkgver") != version:
+        return "the fetched file is %s %s, not %s %s" % (info.get("pkgname"), info.get("pkgver"), name, version)
+    return None
+
+
+def main(argv):
+    global ROOT
+    services, args = [], []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--root" and i + 1 < len(argv):
+            ROOT = argv[i + 1]
+            i += 2
+        elif a == "--service" and i + 1 < len(argv):
+            services.extend(argv[i + 1].split())
+            i += 2
+        else:
+            args.append(a)
+            i += 1
+    if args == ["boot-owners"]:
+        files, prefixes, svcs = boot_path(services)
+        print("boot path: %d files, services: %s" % (len(files), " ".join(svcs)))
+        for name, paths in sorted(owned_files(host("/lib/apk/db/installed")).items()):
+            for p in paths:
+                r = resolve_member(p)
+                if p in files or r in files or under(p, prefixes) or under(r, prefixes):
+                    print("%s %s" % (name, p))
+                    break
+        return 0
+    if len(args) < 2 or args[0] != "decide":
+        print("usage: tsx-restart-class [--root DIR] [--service NAME]... decide FETCHDIR NAME=VERSION... | boot-owners",
+              file=sys.stderr)
+        return 2
+    fetchdir, wants = args[1], args[2:]
+    try:
+        files, prefixes, svcs = boot_path(services)
+        print("boot path: %d files, services: %s" % (len(files), " ".join(svcs)))
+        owned = owned_files(host("/lib/apk/db/installed"))
+        decision = 0
+        for w in wants:
+            if "=" not in w:
+                raise RuntimeError("bad argument %s" % w)
+            name, version = w.split("=", 1)
+            why = None
+            for p in owned.get(name, []):
+                r = resolve_member(p)
+                if p in files or r in files or under(p, prefixes) or under(r, prefixes):
+                    why = "its installed version has %s on the boot path" % p
+                    break
+            if why is None:
+                try:
+                    why = classify(os.path.join(fetchdir, "%s-%s.apk" % (name, version)), name, version,
+                                   files, prefixes)
+                except (OSError, tarfile.TarError, EOFError, ValueError) as e:
+                    why = "its file list cannot be read (%s)" % e
+            if why:
+                decision = 1
+                print("%s restart %s" % (name, why))
+            else:
+                print("%s plain" % name)
+        print("decision %d" % decision)
+    except Exception as e:  # a restart class when in doubt
+        print("error: %s" % e)
+        print("decision 1")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

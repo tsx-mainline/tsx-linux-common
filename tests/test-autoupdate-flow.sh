@@ -55,6 +55,12 @@ case "\$1 \${2:-}" in
 	for fd in 8 9; do [ -e /proc/self/fd/\$fd ] && echo "APK-FD\$fd-UPDATE \$(readlink /proc/self/fd/\$fd)" >> "$T/fd8.log"; done
 	cat "$T/update.txt" 2>/dev/null; exit "\${APK_UPDATE_RC:-0}";;
 "upgrade --simulate") cat "$T/sim.txt" 2>/dev/null; exit 0;;
+"fetch -o")
+	# apk fetch -o DIR NAME...: one empty file for each name (the stub classifier does not read them)
+	d=\$3; shift 3
+	for n in "\$@"; do : > "\$d/\$n.fetched"; done
+	ls "\$d" > "$T/fetch.seen"
+	exit "\${APK_FETCH_RC:-0}";;
 "upgrade "|"upgrade --force-missing-repositories")
 	# a descriptor of the lock of tsx-autoupdate must not reach apk
 	[ -e /proc/self/fd/8 ] && echo "APK-FD8 \$(readlink /proc/self/fd/8)" >> "$T/fd8.log"
@@ -963,7 +969,7 @@ chk "$(sed -n 's/^in_progress //p' "$T/state/fields")/$(ha .in_progress)" "0/fal
 # exported, set before each hook call; the post hook also gets 1 when apk changed a package that needs a
 # restart although the check did not list it (the safety net), and the restart follows then
 RL="$T/restart.log"; export TSX_FAKE_RESTART_LOG=$RL
-rl() { tr '\n' ',' < "$RL" 2>/dev/null | sed 's/,$//'; }
+rl() { [ -f "$RL" ] && tr '\n' ',' < "$RL" | sed 's/,$//'; }
 conf manual on
 # a package that needs no restart: 0 for both hooks, no restart
 reset_state 62; rm -f "$PU" "$HOOK" "$RL"
@@ -1065,6 +1071,78 @@ chk "$(rl)" "post 1 shell" "20l-17: the new try with nothing pending: 1"
 rm -f "$RL"
 TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:32 run post-update >/dev/null 2>&1
 chk "$(rl)" "post 1 shell" "20l-17: post-update by hand: 1 (0 in the environment is not used)"
+
+# 20l-18: the restart class by files (TSX_RESTART_BY_FILES=on, docs/autoupdate.md "The restart class by
+# files"): apk fetch of the pending packages, then the classifier (a stub here: tests/test-restart-class.sh
+# tests the real one); its decision goes to both hooks and the restart. Fail-safe: 1.
+cat > "$T/bin/rclass" <<EOF2
+#!/bin/sh
+echo "\$*" >> "$T/rclass.calls"
+d=\$(cat "$T/rclass.out" 2>/dev/null)
+[ "\$d" = none ] || echo "decision \${d:-0}"
+exit 0
+EOF2
+chmod +x "$T/bin/rclass"
+export TSX_RESTART_BY_FILES=on TSX_BOOT_PATH_SERVICES="boot-ok mark" TSX_RESTART_CLASS="$T/bin/rclass"
+rcl() { [ -f "$T/rclass.calls" ] && tr '\n' ',' < "$T/rclass.calls" | sed 's/,$//'; }
+rbf() {  # rbf N: a fresh state with libfoo pending (needs no restart by name)
+	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/fetch.seen"
+	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+}
+rbf 74
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:00 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the classifier says 0: no arm decision, no restart"
+chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo.fetched" "20l-18: apk fetch of the pending package into the fetch folder"
+chk "$(rcl)" "--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0" "20l-18: the classifier gets the board's services, the folder and NAME=VERSION"
+[ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the fetch folder stays"; fail=1; }
+grep -q '^APK fetch -o' "$T/apk.calls" || { echo "FAIL: 20l-18: no apk fetch call"; fail=1; }
+grep -q 'restart class by files: decision 0' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the decision"; fail=1; }
+rbf 75; echo 1 > "$T/rclass.out"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:05 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")/$(sed -n 's/^restart_required //p' "$T/state/fields")" "pre 1 shell,post 1 shell/1/1" "20l-18: the classifier says 1: both hooks 1, the restart"
+grep -q 'restart class by files: decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the decision 1"; fail=1; }
+rbf 76; echo none > "$T/rclass.out"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:10 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/1" "20l-18: no decision line from the classifier: 1"
+rbf 77
+TSX_FAKE_POST_UPDATE_RC=0 APK_FETCH_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/" "20l-18: a failed apk fetch: 1, the classifier does not run"
+# the name rule already says 1 (musl): no fetch, no classifier
+rbf 78; printf '(1/1) Upgrading musl (1.2.5-r0 -> 1.2.5-r1)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:20 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 1 shell,post 1 shell//0" "20l-18: the name rule says 1: no fetch, no classifier"
+# the board step of an earlier install is open (retry 1): the full step, no fetch
+rbf 79; printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:25 run now >/dev/null
+chk "$(pu_state)/$(cat "$T/run/restart-block" 2>/dev/null)" "retry 1/hold retry 1" "20l-18: retry 1 blocks the Restart button (hold retry 1)"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; reset_calls; rm -f "$RL" "$T/rclass.calls"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:26 run now >/dev/null
+chk "$(rl)/$(rcl)/$(pu_state)" "pre 1 shell,post 1 shell//" "20l-18: retry 1 open: no fetch, both hooks 1"
+[ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-18: the block stays after the good step"; fail=1; }
+# the safety net by files: apk also adds libbar, which was not pending (not inspected): 1, the restart
+rbf 80; printf 'libbar-1-r0\n' > "$T/extra.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:30 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 1 shell/1" "20l-18: an unlisted, uninspected package: the post hook gets 1, the restart"
+grep -q 'apk changed libbar, which the restart class by files did not inspect: restart decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the safety net by files"; fail=1; }
+# a board that does not opt in: no fetch, no classifier (the decision of the check)
+rbf 81
+TSX_RESTART_BY_FILES=off TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:35 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 0 shell,post 0 shell//0" "20l-18: TSX_RESTART_BY_FILES off: no fetch, no classifier"
+# "owed" after a power loss blocks the Restart button too (hold owed)
+rbf 82
+NOWDATE=2026-02-17 NOWHHMM=12:40 run check >/dev/null
+sed -i -e 's/^post_update.*/post_update owed/' -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
+echo boot-83 > "$T/bootid"; NOWDATE=2026-02-17 NOWHHMM=12:41 run boot >/dev/null
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-18: owed after a boot: the block hold owed"
+# the read-only install check of the board refuses: nothing is fetched, no hook runs
+rbf 84
+TSX_FAKE_INSTALL_CHECK=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:45 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")/$(grep -cx 'APK upgrade' "$T/apk.calls")" "//0/0" "20l-18: the install check refuses: no fetch, no classifier, no hook, no apk upgrade"
+chk "$(sed -n 's/^last_result //p' "$T/state/fields")/$(jf "$T/run/update.json" .pending_count)" "install check rc=1/1" "20l-18: last_result names the check, the package stays pending"
+rbf 85
+TSX_FAKE_INSTALL_CHECK=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:46 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-18: the install check passes: the install as before"
+unset TSX_RESTART_BY_FILES TSX_BOOT_PATH_SERVICES TSX_RESTART_CLASS
 unset TSX_FAKE_RESTART_LOG
 unset TSX_FAKE_PRE_UPDATE TSX_FAKE_PRE_UPDATE_PEEK TSX_FAKE_POST_UPDATE TSX_FAKE_POST_UPDATE_FIELDS
 reset_state 45
