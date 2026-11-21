@@ -12,8 +12,16 @@
 # FETCHDIR holds the packages that `apk fetch -o FETCHDIR` fetched (NAME-VERSION.apk).
 # For each NAME=VERSION it prints one line "NAME restart REASON" or "NAME plain",
 # and at the end "decision 1" (at least one package is of the restart class)
-# or "decision 0". Exit 0. Any error prints "error: ..." and "decision 1" (a
-# restart class when in doubt), exit 0 too. Exit 2: a usage error.
+# or "decision 0". The exit status is the decision: 10 means decision 0, any
+# other status (1 = decision 1, an error, a crash) means the restart class.
+# Any error prints "error: ..." and "decision 1". Exit 2: a usage error.
+#
+#   tsx-restart-class [--root DIR] [--service NAME]... owned NAME...
+#
+# The same without a fetch: only the installed versions are looked at. Exit
+# 1 (decision 1) when an installed version of NAME owns a file of the boot
+# path; exit 10 when none does (the fetch and "decide" still have to look at
+# the new files); any other status: as 1.
 #
 # The boot path is computed from the running system (the root, / on the
 # panel), read only:
@@ -53,13 +61,20 @@ ROOT = "/"
 PATH_DIRS = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
 LIB_DIRS = ["/lib", "/usr/lib", "/usr/local/lib"]
 PREFIXES = ["/lib/modules", "/lib/firmware", "/usr/lib/modules", "/usr/lib/firmware", "/boot",
-            "/etc/runlevels/sysinit", "/etc/runlevels/boot", "/lib/rc", "/usr/libexec/rc"]
+            "/etc/runlevels/sysinit", "/etc/runlevels/boot", "/lib/rc", "/usr/libexec/rc",
+            # what the boot services read (udev, modules, sysctl) and every service file
+            "/etc/udev", "/lib/udev", "/usr/lib/udev", "/etc/modprobe.d", "/lib/modprobe.d",
+            "/usr/lib/modprobe.d", "/etc/modules-load.d", "/usr/lib/modules-load.d", "/etc/sysctl.d",
+            "/usr/lib/sysctl.d", "/etc/init.d", "/etc/conf.d"]
 FIXED = ["/sbin/init", "/etc/inittab", "/sbin/openrc", "/sbin/openrc-run", "/etc/rc.conf", "/etc/fstab",
-         "/sbin/mount", "/bin/mount", "/sbin/fsck", "/sbin/e2fsck", "/sbin/fsck.ext4", "/sbin/swapon",
-         "/sbin/modprobe", "/bin/sh"]
+         "/etc/modules", "/etc/sysctl.conf", "/sbin/mount", "/bin/mount", "/sbin/fsck", "/sbin/e2fsck",
+         "/sbin/fsck.ext4", "/sbin/swapon", "/sbin/modprobe", "/sbin/depmod", "/bin/sh"]
+# pseudo and run-time file systems: never read
+SKIP = ("/proc", "/sys", "/dev", "/run", "/tmp")
 SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade", ".pre-deinstall",
                 ".post-deinstall", ".trigger")
-SCRIPT_RE = re.compile(r"rc-update|/etc/runlevels|/etc/inittab|/etc/init\.d|/lib/modules|/boot\b|mkinitfs")
+SCRIPT_RE = re.compile(r"rc-update|/etc/runlevels|/etc/inittab|/etc/init\.d|/etc/conf\.d|/lib/modules|/boot\b|mkinitfs"
+                       r"|/etc/fstab|/etc/rc\.conf|/etc/modules|modprobe\.d|modules-load\.d|/etc/udev|depmod|sysctl")
 MARKER = "usr/share/tsx/restart-class/"
 WORD_RE = re.compile(r"[A-Za-z0-9_./+-]+")
 MAX_SCRIPT = 1 << 20
@@ -226,7 +241,7 @@ def boot_path(services):
     files, todo = set(), []
 
     def add(p):
-        if not p.startswith("/"):
+        if not p.startswith("/") or under(p, SKIP):
             return
         for q in (p, resolve(p)):
             if q not in files:
@@ -324,6 +339,15 @@ def owned_files(dbpath):
     return owned
 
 
+def owner_reason(paths, files, prefixes):
+    """the reason when one of the installed paths is on the boot path, else None"""
+    for p in paths:
+        r = resolve_member(p)
+        if p in files or r in files or under(p, prefixes) or under(r, prefixes):
+            return "its installed version has %s on the boot path" % p
+    return None
+
+
 def classify(path, name, version, files, prefixes):
     """None (plain) or the reason why the fetched package is of the restart class"""
     if not os.path.isfile(path):
@@ -332,6 +356,8 @@ def classify(path, name, version, files, prefixes):
     with tarfile.open(path, "r:gz", ignore_zeros=True) as t:
         for m in t:
             n = m.name
+            if "\n" in n or "\r" in n:
+                return "a file name with a line break"
             if n.startswith("./"):
                 n = n[2:]
             if n == ".PKGINFO":
@@ -387,6 +413,24 @@ def main(argv):
                     print("%s %s" % (name, p))
                     break
         return 0
+    if args and args[0] == "owned":
+        try:
+            files, prefixes, svcs = boot_path(services)
+            owned = owned_files(host("/lib/apk/db/installed"))
+            hit = 0
+            for name in args[1:]:
+                why = owner_reason(owned.get(name, []), files, prefixes)
+                if why:
+                    print("%s restart %s" % (name, why))
+                    hit = 1
+                else:
+                    print("%s unknown" % name)
+            print("decision %d" % 1 if hit else "decision unknown")
+            return 1 if hit else 10
+        except Exception as e:  # a restart class when in doubt
+            print("error: %s" % e)
+            print("decision 1")
+            return 1
     if len(args) < 2 or args[0] != "decide":
         print("usage: tsx-restart-class [--root DIR] [--service NAME]... decide FETCHDIR NAME=VERSION... | boot-owners",
               file=sys.stderr)
@@ -401,12 +445,7 @@ def main(argv):
             if "=" not in w:
                 raise RuntimeError("bad argument %s" % w)
             name, version = w.split("=", 1)
-            why = None
-            for p in owned.get(name, []):
-                r = resolve_member(p)
-                if p in files or r in files or under(p, prefixes) or under(r, prefixes):
-                    why = "its installed version has %s on the boot path" % p
-                    break
+            why = owner_reason(owned.get(name, []), files, prefixes)
             if why is None:
                 try:
                     why = classify(os.path.join(fetchdir, "%s-%s.apk" % (name, version)), name, version,
@@ -419,10 +458,11 @@ def main(argv):
             else:
                 print("%s plain" % name)
         print("decision %d" % decision)
+        return 1 if decision else 10
     except Exception as e:  # a restart class when in doubt
         print("error: %s" % e)
         print("decision 1")
-    return 0
+        return 1
 
 
 if __name__ == "__main__":

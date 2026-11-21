@@ -237,7 +237,7 @@ _cs=${TSX_CONF_SH:-/usr/local/lib/tsx/conf.sh}   # tsx-base. A checkout has it i
 
 # The classifier of the restart class by files (see "Board hooks"). A checkout has it in libexec/.
 RESTART_CLASS=${TSX_RESTART_CLASS:-/usr/local/libexec/tsx/tsx-restart-class}
-[ -x "$RESTART_CLASS" ] || RESTART_CLASS=$(dirname "$0")/../libexec/tsx/tsx-restart-class
+[ -n "${TSX_RESTART_CLASS:-}" ] || [ -x "$RESTART_CLASS" ] || RESTART_CLASS=$(dirname "$0")/../libexec/tsx/tsx-restart-class
 CONF=${TSX_AUTOUPDATE_CONF:-/etc/tsx/autoupdate.conf}
 RUN=${TSX_RUN_DIR:-/run/tsx}
 OVERRIDE=${TSX_AUTOUPDATE_OVERRIDE:-$RUN/autoupdate.conf}
@@ -363,20 +363,31 @@ restart_by_files() {
 	pairs=$(printf '%s\n' "$1" | tr ';' '\n' | sed -n 's/^ *\([^ ]*\) (.* -> \([^)]*\)) *$/\1=\2/p')
 	RBF_NAMES=$(printf '%s\n' "$pairs" | sed 's/=.*//')
 	[ -n "$pairs" ] || { log "restart class by files: no pending list: decision 1"; return 0; }
+	if [ ! -x "$RESTART_CLASS" ]; then
+		log "restart class by files: no $RESTART_CLASS: decision 1"
+		return 0
+	fi
+	# First the installed versions (no download): the decision 1 needs no fetch.
+	# The exit status is the decision: 10 = not by the installed files.
+	# shellcheck disable=SC2086
+	out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" owned $RBF_NAMES 2>&1 8>&- 9>&-); orc=$?
+	printf '%s\n' "$out" | sed 's/^/restart class by files: /' >>"$LOG"
+	if [ $orc -ne 10 ]; then
+		log "restart class by files: the installed files decide (rc=$orc): decision 1"
+		return 0
+	fi
 	fd=$STATE/fetch
 	rm -rf "$fd"; mkdir -p "$fd" || { log "restart class by files: cannot make $fd: decision 1"; return 0; }
 	# shellcheck disable=SC2086
-	apk fetch --no-logfile ${APK_FORCE:-} -o "$fd" $RBF_NAMES >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
+	apk fetch --no-logfile --timeout "$APK_NET_TIMEOUT" ${APK_FORCE:-} -o "$fd" $pairs >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
 	if [ $frc -ne 0 ]; then
 		log "restart class by files: apk fetch FAILED rc=$frc: decision 1"
-	elif [ ! -x "$RESTART_CLASS" ]; then
-		log "restart class by files: no $RESTART_CLASS: decision 1"
 	else
 		# shellcheck disable=SC2086
-		out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" decide "$fd" $pairs 2>&1 8>&- 9>&-)
+		out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" decide "$fd" $pairs 2>&1 8>&- 9>&-); drc=$?
 		printf '%s\n' "$out" | sed 's/^/restart class by files: /' >>"$LOG"
-		case $NL$out$NL in *"${NL}decision 0$NL"*) RBF=0;; esac
-		log "restart class by files: decision $RBF"
+		[ $drc -eq 10 ] && RBF=0
+		log "restart class by files: decision $RBF (rc=$drc)"
 	fi
 	rm -rf "$fd"
 	return 0
@@ -619,7 +630,8 @@ write_status() { compute_view; write_update_json_body; write_ha_json_body; write
 # install with the board step runs (tsx-panelctl also checks that a run holds
 # the lock), "hold N" while a failed board step waits for a person, and
 # "hold retry 1" or "hold owed" while the board step is not done and the
-# next install runs it again (owner 2026-11-20: no restart before it is done). Without a
+# next install runs it again (owner 2026-11-20: no restart before it is done;
+# also during the install itself, after the field is "owed"). Without a
 # STOP hold, only a board with tsx_board_post_update writes the file: on the
 # other boards there is none.
 #
@@ -652,12 +664,14 @@ write_restart_block_now() {
 	case $rb_pu in
 	hold*) printf '%s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block";;
 	*)
-		if [ "$rb_ip" = 1 ]; then printf 'busy\n' > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
-		elif [ -n "$rb_pu" ]; then
+		if [ -n "$rb_pu" ]; then
 			# "owed" or "retry 1": the step is not done, so a restart may boot a
 			# state that the step did not prepare (slot A not armed). Every
-			# tsx-panelctl blocks a first line "hold ...".
+			# tsx-panelctl blocks a first line "hold ...". Also while an install
+			# runs (in_progress), and also when a run that died left in_progress:
+			# "busy" alone counts only while a run holds the lock.
 			printf 'hold %s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
+		elif [ "$rb_ip" = 1 ]; then printf 'busy\n' > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
 		else rm -f "$RUN/restart-block"; fi;;
 	esac
 	return 0
@@ -832,6 +846,7 @@ ensure_boot() {
 	# run survives a boot. Only a board with the post-update hook gets this,
 	# so the other boards stay as they were.
 	if have_post_hook; then
+		rm -rf "$STATE/fetch"
 		set_fields "$f" in_progress=0
 		fget eb_pu "$f" post_update
 		[ -z "$eb_pu" ] || log "boot: the board step after the last install is not done ($eb_pu)"

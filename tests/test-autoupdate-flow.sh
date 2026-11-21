@@ -909,7 +909,7 @@ grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-10: Install did not resta
 reset_state 53; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"
 TSX_FAKE_POST_UPDATE_RC=0 TSX_FAKE_POST_UPDATE_SLEEP=2 NOWDATE=2026-02-13 NOWHHMM=12:50 run now >/dev/null &
 RP=$!; sleep 1
-chk "$(cat "$T/run/restart-block" 2>/dev/null)" busy "20l-11: busy while the install runs"
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-11: hold owed while the install runs (the field is owed)"
 wait $RP
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-11: the file stays after a good install"; fail=1; }
 reset_state 54; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"
@@ -1077,23 +1077,32 @@ chk "$(rl)" "post 1 shell" "20l-17: post-update by hand: 1 (0 in the environment
 # tests the real one); its decision goes to both hooks and the restart. Fail-safe: 1.
 cat > "$T/bin/rclass" <<EOF2
 #!/bin/sh
+# the exit status is the decision: 10 = 0 (plain), anything else = 1
 echo "\$*" >> "$T/rclass.calls"
+case "\$*" in
+*" owned "*) o=\$(cat "$T/rclass.owned" 2>/dev/null); [ "\${o:-0}" = 1 ] && { echo "decision 1"; exit 1; }; echo "decision unknown"; exit 10;;
+esac
 d=\$(cat "$T/rclass.out" 2>/dev/null)
-[ "\$d" = none ] || echo "decision \${d:-0}"
-exit 0
+case \$d in
+none) exit 0;;
+lie) echo "decision 0"; exit 1;;
+1) echo "decision 1"; exit 1;;
+*) echo "decision 0"; exit 10;;
+esac
 EOF2
 chmod +x "$T/bin/rclass"
 export TSX_RESTART_BY_FILES=on TSX_BOOT_PATH_SERVICES="boot-ok mark" TSX_RESTART_CLASS="$T/bin/rclass"
 rcl() { [ -f "$T/rclass.calls" ] && tr '\n' ',' < "$T/rclass.calls" | sed 's/,$//'; }
 rbf() {  # rbf N: a fresh state with libfoo pending (needs no restart by name)
-	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/fetch.seen"
+	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/rclass.owned" "$T/fetch.seen"
 	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
 }
 rbf 74
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:00 run now >/dev/null
 chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the classifier says 0: no arm decision, no restart"
-chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo.fetched" "20l-18: apk fetch of the pending package into the fetch folder"
-chk "$(rcl)" "--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0" "20l-18: the classifier gets the board's services, the folder and NAME=VERSION"
+chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo=1.1-r0.fetched" "20l-18: apk fetch of the pending package (NAME=VERSION) into the fetch folder"
+chk "$(rcl)" "--service boot-ok mark owned libfoo,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0" "20l-18: the classifier: owned first, then decide with the board's services, the folder and NAME=VERSION"
+grep -q '^fetch -o .* nonet=0 timeout=20$' "$T/apk.opts" || { echo "FAIL: 20l-18: apk fetch without --timeout 20: $(grep '^fetch' "$T/apk.opts")"; fail=1; }
 [ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the fetch folder stays"; fail=1; }
 grep -q '^APK fetch -o' "$T/apk.calls" || { echo "FAIL: 20l-18: no apk fetch call"; fail=1; }
 grep -q 'restart class by files: decision 0' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the decision"; fail=1; }
@@ -1106,7 +1115,19 @@ TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:10 run now >/dev/null
 chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/1" "20l-18: no decision line from the classifier: 1"
 rbf 77
 TSX_FAKE_POST_UPDATE_RC=0 APK_FETCH_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
-chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/" "20l-18: a failed apk fetch: 1, the classifier does not run"
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: a failed apk fetch: 1, decide does not run"
+# the installed files decide (owned exit 1): 1 with no fetch
+rbf 86; echo 1 > "$T/rclass.owned"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:16 run now >/dev/null
+chk "$(rl)/$(grep -c '^APK fetch' "$T/apk.calls")/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/0/1" "20l-18: owned says 1: no fetch, both hooks 1, the restart"
+# a line "decision 0" with another exit status (review MINOR-1): 1
+rbf 87; echo lie > "$T/rclass.out"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:17 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-18: the output says decision 0 but the exit status is not 10: 1"
+# a classifier path that does not exist: 1 (no checkout fallback when TSX_RESTART_CLASS is set)
+rbf 88
+TSX_RESTART_CLASS=$T/no-such-classifier TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:18 run now >/dev/null
+chk "$(rl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 1 shell,post 1 shell/0" "20l-18: no classifier: 1, no fetch"
 # the name rule already says 1 (musl): no fetch, no classifier
 rbf 78; printf '(1/1) Upgrading musl (1.2.5-r0 -> 1.2.5-r1)\n' > "$T/sim.txt"
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:20 run now >/dev/null
@@ -1134,6 +1155,16 @@ NOWDATE=2026-02-17 NOWHHMM=12:40 run check >/dev/null
 sed -i -e 's/^post_update.*/post_update owed/' -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
 echo boot-83 > "$T/bootid"; NOWDATE=2026-02-17 NOWHHMM=12:41 run boot >/dev/null
 chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-18: owed after a boot: the block hold owed"
+# a run that died with no boot left in_progress 1 and owed (review MINOR-3): a check writes hold owed, not busy
+rbf 89
+NOWDATE=2026-02-17 NOWHHMM=12:42 run check >/dev/null
+sed -i -e 's/^post_update.*/post_update owed/' -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
+NOWDATE=2026-02-17 NOWHHMM=12:43 run check >/dev/null
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-18: a stale in_progress with owed: hold owed (not busy)"
+# a stale fetch folder of a run that a boot cut short is removed at the boot
+mkdir -p "$T/state/fetch"; : > "$T/state/fetch/x.apk"; echo boot-90 > "$T/bootid"
+NOWDATE=2026-02-17 NOWHHMM=12:44 run boot >/dev/null
+[ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the stale fetch folder stays after a boot"; fail=1; }
 # the read-only install check of the board refuses: nothing is fetched, no hook runs
 rbf 84
 TSX_FAKE_INSTALL_CHECK=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:45 run now >/dev/null

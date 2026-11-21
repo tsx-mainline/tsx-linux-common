@@ -174,6 +174,10 @@ def make_root(R, bits=64):
     elf(R + "/usr/lib/libfontenc.so.1", [], bits=bits)
     link(R + "/etc/runlevels/default/kiosk", "/etc/init.d/kiosk")
     write(R + "/lib/modules/6.18/kernel/x.ko", "m")
+    # a boot script that names pseudo files (never read): /proc/kcore, /dev/console
+    write(R + "/etc/init.d/devfs", "#!/sbin/openrc-run\nstart() { cat /proc/kcore > /dev/null; ls /sys/x /run/y; }\n", 0o755)
+    link(R + "/etc/runlevels/sysinit/devfs", "/etc/init.d/devfs")
+    write(R + "/proc/kcore", b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\xff" * 4)
     # a boot service whose program is a script with its own interpreter, and an
     # ELF program with its own loader (PT_INTERP)
     write(R + "/etc/init.d/clock", "#!/sbin/openrc-run\nstart() { /usr/sbin/clockset; /usr/sbin/clockelf; }\n", 0o755)
@@ -209,23 +213,23 @@ def main():
         rc, out = run(R, "--service", "boot-ok", "boot-owners")
         eq(rc, 0, "boot-owners exits 0")
         owners = sorted(l.split()[0] for l in lines(out))
-        eq(owners, ["bootfiles", "busybox", "eudev", "eudev-libs", "markpkg", "musl", "openrc", "zlib"],
+        eq(owners, ["bootfiles", "busybox", "eudev", "eudev-libs", "markpkg", "musl", "oldboot", "openrc", "zlib"],
            "the owners: init, the loader, OpenRC and its library, the sysinit service's program and its "
            "library closure, the board's --service chain (a shell script that runs markprog)")
         rc, out = run(R, "boot-owners")
         eq("markpkg" in out, False, "without --service the default runlevel does not count")
-        eq(out.splitlines()[0], "boot path: %s files, services: clock udev" % out.splitlines()[0].split()[2],
-           "the sysinit and boot runlevels count by themselves")
+        eq(out.splitlines()[0], "boot path: %s files, services: clock devfs udev" % out.splitlines()[0].split()[2],
+           "the sysinit and boot runlevels count by themselves; /proc/kcore (a broken ELF here) is never read")
 
         print("== decide ==")
         apk(D, "libfontenc", "1.1.10-r0", ["usr/", "usr/lib/", "usr/lib/libfontenc.so.1.0.0",
                                            "usr/lib/libfontenc.so.1 -> libfontenc.so.1.0.0"])
         rc, out = run(R, "--service", "boot-ok", "decide", D, "libfontenc=1.1.10-r0")
-        eq((rc, lines(out)), (0, ["libfontenc plain", "decision 0"]), "no overlap: plain, decision 0")
+        eq((rc, lines(out)), (10, ["libfontenc plain", "decision 0"]), "no overlap: plain, decision 0, exit 10")
 
         apk(D, "zlib", "1.4-r0", ["usr/lib/libz.so.1"])
         rc, out = run(R, "decide", D, "zlib=1.4-r0")
-        eq(lines(out)[-1], "decision 1", "a library of the closure (zlib): decision 1")
+        eq((rc, lines(out)[-1]), (1, "decision 1"), "a library of the closure (zlib): decision 1, exit 1")
         eq("zlib restart its installed version has /usr/lib/libz.so.1" in out, True, "the reason names the file")
 
         # a new package that adds a file on the boot path (lib/ -> usr/lib in the package)
@@ -280,6 +284,28 @@ def main():
         apk(D, "ldcustom", "2-r0", ["opt/ld-custom.so.1"])
         rc, out = run(R, "decide", D, "ldcustom=2-r0")
         eq("ldcustom restart its file /opt/ld-custom.so.1 is on the boot path" in out, True, "the PT_INTERP loader of a boot program: restart")
+        # owned: the installed versions only (no fetch needed)
+        rc, out = run(R, "owned", "zlib", "libfontenc")
+        eq((rc, lines(out)), (1, ["zlib restart its installed version has /usr/lib/libz.so.1 on the boot path",
+                                  "libfontenc unknown", "decision 1"]), "owned: zlib by its installed files, exit 1")
+        rc, out = run(R, "owned", "libfontenc", "newpkg")
+        eq((rc, lines(out)[-1]), (10, "decision unknown"), "owned: none by the installed files: exit 10 (fetch needed)")
+        # what the boot services read: udev rules, modprobe.d, any service file; scripts that edit them
+        apk(D, "udevrules", "1-r0", ["usr/lib/udev/rules.d/60-x.rules"])
+        rc, out = run(R, "decide", D, "udevrules=1-r0")
+        eq(lines(out)[-1], "decision 1", "a udev rule (lib/udev through the /usr merge): restart")
+        apk(D, "svcpkg", "1-r0", ["etc/init.d/othersvc"])
+        rc, out = run(R, "decide", D, "svcpkg=1-r0")
+        eq(lines(out)[-1], "decision 1", "an init script of any service: restart")
+        apk(D, "depmodder", "1-r0", ["usr/bin/d"], scripts={".trigger": "#!/bin/sh\ndepmod -a\n"})
+        rc, out = run(R, "decide", D, "depmodder=1-r0")
+        eq("depmodder restart its .trigger names depmod" in out, True, "a script that runs depmod: restart")
+        apk(D, "fstabber", "1-r0", ["usr/bin/f"], scripts={".post-install": "#!/bin/sh\necho x >> /etc/fstab\n"})
+        rc, out = run(R, "decide", D, "fstabber=1-r0")
+        eq(lines(out)[-1], "decision 1", "a script that edits /etc/fstab: restart")
+        apk(D, "nlname", "1-r0", ["usr/share/a\ndecision 0"])
+        rc, out = run(R, "decide", D, "nlname=1-r0")
+        eq((rc, lines(out)[-1]), (1, "decision 1"), "a member name with a line break: restart, exit 1")
         # several: one restart makes the decision 1
         rc, out = run(R, "decide", D, "libfontenc=1.1.10-r0", "zlib=1.4-r0")
         eq(lines(out), ["libfontenc plain",
@@ -288,7 +314,7 @@ def main():
         # errors: no installed database, a bad argument, usage
         os.rename(R + "/lib/apk/db/installed", R + "/lib/apk/db/x")
         rc, out = run(R, "decide", D, "libfontenc=1.1.10-r0")
-        eq((rc, lines(out)[-1], out.count("error:")), (0, "decision 1", 1), "no installed database: error, decision 1")
+        eq((rc, lines(out)[-1], out.count("error:")), (1, "decision 1", 1), "no installed database: error, decision 1, exit 1")
         os.rename(R + "/lib/apk/db/x", R + "/lib/apk/db/installed")
         rc, out = run(R, "decide", D, "noversion")
         eq(lines(out)[-1], "decision 1", "a bad argument: decision 1")
