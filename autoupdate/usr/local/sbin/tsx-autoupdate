@@ -128,7 +128,8 @@
 #   TSX_BOOT_PATH_SERVICES, their programs and libraries, the modules, the
 #   firmware, fstab). A match, a failed fetch or any error gives the
 #   decision 1 for the whole install. The safety net then also counts every
-#   package that apk changed but that was not pending (not inspected).
+#   package that apk changed but that was not pending (not inspected), and
+#   an inspected one that apk installed in another version or removed.
 #
 # STOP holds: a program outside tsx-autoupdate (the OWNER, for example the
 # step 2 of uc-pxx, owner "step2") can stop every install and restart until a
@@ -363,6 +364,7 @@ fetched_exactly() {
 		_fx_f=$_fx_d/${_fx_p%%=*}-${_fx_p#*=}.apk
 		if [ ! -f "$_fx_f" ] || [ -L "$_fx_f" ]; then FX_WHY="no ${_fx_f##*/}"; return 1; fi
 	done
+	# The extras: this loop needs globbing on (never call it under set -f).
 	for _fx_f in "$_fx_d"/* "$_fx_d"/.[!.]* "$_fx_d"/..?*; do
 		[ -e "$_fx_f" ] || [ -L "$_fx_f" ] || continue
 		_fx_ok=0
@@ -374,15 +376,24 @@ fetched_exactly() {
 	return 0
 }
 
+# rbf_want_to VAR NAME: VAR gets NAME-VERSION of the inspected pair of NAME, or nothing.
+rbf_want_to() {
+	_rw_v=
+	for _rw_p in $RBF_PAIRS; do [ "${_rw_p%%=*}" = "$2" ] && _rw_v="$2-${_rw_p#*=}"; done
+	eval "$1=\$_rw_v"
+}
+
 # restart_by_files PENDING_LIST: the restart class by files (see "Board
 # hooks"). PENDING_LIST is the field pending_list ("name (old -> new); ...").
 # It sets RBF to 1 (a package of the restart class, or any failure) or 0, and
 # RBF_NAMES to the inspected names. The fetch writes only $STATE/fetch.
 RBF=1 RBF_NAMES=
+RBF_PAIRS=
 restart_by_files() {
 	RBF=1
 	pairs=$(printf '%s\n' "$1" | tr ';' '\n' | sed -n 's/^ *\([^ ]*\) (.* -> \([^)]*\)) *$/\1=\2/p')
 	RBF_NAMES=$(printf '%s\n' "$pairs" | sed 's/=.*//')
+	RBF_PAIRS=$pairs
 	[ -n "$pairs" ] || { log "restart class by files: no pending list: decision 1"; return 0; }
 	if [ ! -x "$RESTART_CLASS" ]; then
 		log "restart class by files: no $RESTART_CLASS: decision 1"
@@ -1149,6 +1160,7 @@ do_install() {
 	# The restart class by files (only a board with a hook that opts in): the
 	# pending packages that the name rule does not count are inspected.
 	byfiles=0 RBF_NAMES=
+	RBF_PAIRS=
 	if [ $hooks = 1 ] && [ "${TSX_RESTART_BY_FILES:-off}" = on ]; then
 		byfiles=1
 		if [ "$need_rb" != 1 ] && [ -z "$di_pu" ]; then
@@ -1199,9 +1211,18 @@ do_install() {
 				act_rb=1
 				log "install: apk changed a package that needs a restart, although the check listed none: restart decision 1 ($(printf '%s\n' "$chg" | tr '\n' ' '))"
 			elif [ "$need_rb" != 1 ] && [ $byfiles = 1 ]; then
-				# By files: a changed package that the rule did not inspect counts.
+				# By files: a changed package that the rule did not inspect counts, and so
+				# does an inspected one in another version than the one it inspected (an
+				# index that changed after the fetch).
 				for n in $chg; do
-					case "$NL$RBF_NAMES$NL" in *"$NL$n$NL"*) continue;; esac
+					case "$NL$RBF_NAMES$NL" in
+					*"$NL$n$NL"*)
+						rbf_want_to rbf_w "$n"
+						if [ -n "$rbf_w" ]; then case "$NL$iv$NL" in *"$NL$rbf_w$NL"*) continue;; esac; fi
+						act_rb=1
+						log "install: apk installed $n in another version than the restart class by files inspected (${rbf_w:-none}): restart decision 1"
+						break;;
+					esac
 					act_rb=1
 					log "install: apk changed $n, which the restart class by files did not inspect: restart decision 1"
 					break

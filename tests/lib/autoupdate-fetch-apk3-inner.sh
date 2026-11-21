@@ -53,6 +53,9 @@ mkpkg v2 tsxt-pin 2 /usr/share/tsxt/pin.txt
 mkpkg v2 tsxt-pin 3 /usr/share/tsxt/pin.txt
 mkpkg v1 tsxt-gone 1 /usr/share/tsxt/gone.txt
 mkpkg v2 tsxt-gone 2 /usr/share/tsxt/gone.txt
+mkpkg v1 tsxt-drift 1 /usr/share/tsxt/drift.txt
+mkpkg v2 tsxt-drift 2 /usr/share/tsxt/drift.txt
+mkpkg v3 tsxt-drift 3 /usr/share/tsxt/drift.txt /lib/firmware/tsxt-drift.bin
 ARCH=$(apk --print-arch)
 # tsxt-gone 2-r0 stays in the index of v2, but its file is gone: the fetch fails.
 rm -f "/tmp/repo/v2/$ARCH/tsxt-gone-2-r0.apk"
@@ -89,7 +92,8 @@ run() {
 
 # case_run NAME WANT WORLD...: a fresh state with version 1 of each WORLD
 # entry installed from v1 alone, then both repositories (and EXTRA_REPO, when
-# set); tsx-autoupdate now; the restart decision of the pre hook must be WANT.
+# set); tsx-autoupdate now; the restart decision of the pre hook must be WANT,
+# and the one of the post hook WANT_POST, when set.
 case_run() {
 	_c=$1 _w=$2; shift 2
 	apk del -q $(apk info 2>/dev/null | grep '^tsxt-') > /dev/null 2>&1
@@ -100,11 +104,13 @@ case_run() {
 }" > /etc/apk/repositories
 	run now > /dev/null 2>&1
 	_pre=$(sed -n 's/^pre \([01]\) .*/\1/p' "$T/rl" 2>/dev/null | head -n 1)
-	say "== $_c: pre hook decision ${_pre:-none} (want $_w)"
+	_post=$(sed -n 's/^post \([01]\) .*/\1/p' "$T/rl" 2>/dev/null | head -n 1)
+	say "== $_c: pre hook decision ${_pre:-none} (want $_w), post hook ${_post:-none}${WANT_POST:+ (want $WANT_POST)}"
 	grep -E 'restart class by files|apk fetch|unable to select|^Downloading|install:' "$T/log" | sed 's/^[0-9-]*T[0-9:]* tsx-autoupdate: //; s/^/   /' >> "$R"
 	say "   installed after: $(apk info -v 2>/dev/null | grep '^tsxt-' | tr '\n' ' ')"
 	{ echo "==== $_c"; cat "$T/log"; } >> "$OUT/autoupdate.log"
 	[ "$_pre" = "$_w" ] || bad "$_c: the pre hook got ${_pre:-no decision}, want $_w"
+	[ -z "${WANT_POST:-}" ] || [ "$_post" = "$WANT_POST" ] || bad "$_c: the post hook got ${_post:-no decision}, want $WANT_POST"
 	[ -e "$T/state/fetch" ] && bad "$_c: the fetch folder stays"
 }
 
@@ -122,6 +128,17 @@ grep -q 'tsxt-boot restart its file /lib/firmware/tsxt-boot.bin is on the boot p
 case_run other-version 1 tsxt-pin 'tsxt-pin<3'
 grep -q 'the fetched files are not the pending versions (no tsxt-pin-2-r0.apk)' "$T/log" || [ "$BIN" != /src/autoupdate/usr/local/sbin/tsx-autoupdate ] || bad "other-version: no log line of the other version"
 apk info -v 2>/dev/null | grep -qx 'tsxt-pin-2-r0' || bad "other-version: apk upgrade did not install the pending 2-r0"
+# An index that changes between the fetch and the upgrade (review MINOR-1: a
+# repository that failed at the check comes back): a wrapper of the real apk
+# adds v3 (tsxt-drift 3-r0, a file under /lib/firmware) just before the real
+# apk upgrade. The fetch and the classifier see 2-r0 (plain: pre 0), apk
+# upgrade installs 3-r0: the safety net must give the post hook 1.
+printf '#!/bin/sh\ncase " $* " in *" upgrade "*) case " $* " in *" --simulate "*) ;; *) echo /tmp/repo/v3 >> /etc/apk/repositories;; esac;; esac\nexec /sbin/apk "$@"\n' > "$T/bin/apk"
+chmod +x "$T/bin/apk"
+WANT_POST=1 case_run index-drift 0 tsxt-drift
+rm -f "$T/bin/apk"
+grep -q 'apk installed tsxt-drift in another version than the restart class by files inspected (tsxt-drift-2-r0): restart decision 1' "$T/log" || [ "$BIN" != /src/autoupdate/usr/local/sbin/tsx-autoupdate ] || bad "index-drift: no log line of the safety net"
+apk info -v 2>/dev/null | grep -qx 'tsxt-drift-3-r0' || bad "index-drift: the drift did not happen (tsxt-drift-3-r0 not installed)"
 case_run fetch-fails 1 tsxt-gone
 grep -q 'apk fetch FAILED rc=' "$T/log" || bad "fetch-fails: no line of the failed fetch"
 finish

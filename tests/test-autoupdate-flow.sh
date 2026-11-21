@@ -1148,6 +1148,15 @@ rbf 95; printf '(1/2) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n(2/2) Upgrading gtk+2
 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
 chk "$(rl)/$(grep '^APK fetch' "$T/apk.calls")/$(tr '\n' ' ' < "$T/fetch.seen")" "pre 0 shell,post 0 shell/APK fetch -o $T/state/fetch libfoo gtk+2.0.x/gtk+2.0.x-2.25_p1-r3.apk libfoo-1.1-r0.apk " "20l-18: two packages, a name with a dot and a plus: by name, 0"
 chk "$(rcl)" "--service boot-ok mark owned libfoo gtk+2.0.x,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0 gtk+2.0.x=2.25_p1-r3" "20l-18: two packages: decide gets NAME=VERSION of both"
+# the safety net by files (review MINOR-1): an inspected package that apk upgrade installs in the inspected
+# version: 0; in another version (an index that changed after the fetch): the post hook gets 1, the restart
+rbf 96; echo 1.1 > "$T/libfoo.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the inspected libfoo-1.1-r0 installed as inspected: 0, no restart"
+rbf 97; echo 1.2 > "$T/libfoo.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 1 shell/1" "20l-18: libfoo-1.2-r0 installed although 1.1-r0 was inspected: the post hook gets 1, the restart"
+grep -q 'apk installed libfoo in another version than the restart class by files inspected (libfoo-1.1-r0): restart decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other installed version"; fail=1; }
 # a pending package that a version constraint names would be refused by apk-tools 3 (the old form): the stub refuses it too
 out=$(PATH="$T/bin:$PATH" apk fetch -o "$T" 'libfoo=1.1-r0'); rc=$?
 chk "$rc/$out" "1/libfoo: unable to select package (or its dependencies)" "20l-18: the apk stub refuses NAME=VERSION as apk-tools 3.0.9 does"

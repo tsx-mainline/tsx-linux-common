@@ -19,6 +19,10 @@
 #   boot-path       the new version has a file under /lib/firmware: 1
 #   other-version   the world holds NAME<3: apk upgrade installs 2-r0, apk
 #                   fetch takes 3-r0 (not the pending version): 1
+#   index-drift     the index changes between the fetch and the upgrade (a
+#                   wrapper of apk adds a repository with 3-r0, a file under
+#                   /lib/firmware): pre hook 0 (2-r0 plain), post hook 1
+#                   (the safety net: another version than the inspected one)
 #   fetch-fails     the index names the package, its file is gone: 1
 # The inner part is tests/lib/autoupdate-fetch-apk3-inner.sh (busybox sh).
 set -u
