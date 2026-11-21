@@ -202,7 +202,11 @@ def make_root(R, bits=64):
                 cur = d
             db.append("R:" + b)
         db.append("")
+    # two installed packages with apk triggers: busybox (applet links, on the allowlist) and foocache (not)
+    db += ["C:Q1busyboxsum=", "P:busybox-extra", "", "C:Q1foocachesum=", "P:foocache", ""]
+    db = [l if l != "P:busybox-extra" else "P:busybox" for l in db]
     write(R + "/lib/apk/db/installed", "\n".join(db) + "\n")
+    write(R + "/lib/apk/db/triggers", "Q1busyboxsum= /bin /usr/bin /sbin /usr/sbin\nQ1foocachesum= /usr/share/foo /usr/lib/foo/*\n")
 
 
 def main():
@@ -267,7 +271,8 @@ def main():
         eq("scripted restart its .post-install names rc-update" in out, True, "a script that names rc-update: restart")
         apk(D, "quiet", "1-r0", ["usr/bin/q"], scripts={".post-install": "#!/bin/sh\necho hello\n"})
         rc, out = run(R, "decide", D, "quiet=1-r0")
-        eq(lines(out), ["quiet plain", "decision 0"], "a harmless script: plain")
+        eq(lines(out)[0], "quiet restart it has an install script (.post-install) and is not on the script allowlist",
+           "any install script counts (owner Q15), unless allowlisted")
         # an init script of a non-boot service and the default program: plain
         apk(D, "chromium", "2-r0", ["usr/bin/chromium"])
         rc, out = run(R, "--service", "boot-ok", "decide", D, "chromium=2-r0")
@@ -306,6 +311,17 @@ def main():
         apk(D, "nlname", "1-r0", ["usr/share/a\ndecision 0"])
         rc, out = run(R, "decide", D, "nlname=1-r0")
         eq((rc, lines(out)[-1]), (1, "decision 1"), "a member name with a line break: restart, exit 1")
+        # triggers: a file in a folder that an installed trigger watches
+        apk(D, "binpkg", "1-r0", ["usr/bin/newtool"])
+        rc, out = run(R, "decide", D, "binpkg=1-r0")
+        eq(lines(out), ["binpkg plain", "decision 0"], "a file under /usr/bin fires busybox's trigger, which is allowlisted: plain")
+        apk(D, "foodata", "1-r0", ["usr/share/foo/data.bin"])
+        rc, out = run(R, "decide", D, "foodata=1-r0")
+        eq(lines(out)[0], "foodata restart its file /usr/share/foo/data.bin fires the trigger of foocache (/usr/share/foo), "
+           "which is not on the trigger allowlist", "a file that fires a trigger not on the allowlist: restart")
+        apk(D, "foomod", "1-r0", ["usr/lib/foo/plug/m.so"])
+        rc, out = run(R, "decide", D, "foomod=1-r0")
+        eq(lines(out)[-1], "decision 1", "a trigger pattern with *: restart")
         # several: one restart makes the decision 1
         rc, out = run(R, "decide", D, "libfontenc=1.1.10-r0", "zlib=1.4-r0")
         eq(lines(out), ["libfontenc plain",
@@ -325,6 +341,17 @@ def main():
         rc, out = run(R, "decide", D, "libfontenc=1.1.10-r0")
         eq((lines(out)[0].startswith("error: cannot read the ELF file /usr/bin/udevadm"), lines(out)[-1]),
            (True, "decision 1"), "a broken ELF file on the boot path: error, decision 1")
+
+    print("== a root without the /usr merge (/lib is a folder, as on the UC-P10) ==")
+    with tempfile.TemporaryDirectory() as T:
+        R, D = T + "/root", T + "/fetch"
+        write(R + "/lib/apk/db/installed", "P:nothing\n\n")
+        os.makedirs(R + "/usr/lib")
+        for f in ("lib/modules-load.d/x.conf", "lib/sysctl.d/x.conf", "lib/modprobe.d/x.conf", "lib/udev/rules.d/x.rules"):
+            n = "p" + str(abs(hash(f)) % 1000)
+            apk(D, n, "1-r0", [f])
+            rc, out = run(R, "decide", D, n + "=1-r0")
+            eq((rc, lines(out)[-1]), (1, "decision 1"), "no /usr merge: %s is on the boot path" % f)
 
     print("== 32-bit ELF files ==")
     with tempfile.TemporaryDirectory() as T:

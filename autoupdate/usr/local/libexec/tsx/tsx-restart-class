@@ -44,13 +44,15 @@
 #   - a file of the new version (the file list of the fetched .apk) is on the
 #     boot path or under one of its folders, or
 #   - the new version declares it: a file under usr/share/tsx/restart-class/, or
-#   - an install script of the new version (.pre-install, .post-install,
-#     .pre-upgrade, .post-upgrade, .trigger ...) names the boot setup
-#     (rc-update, /etc/runlevels, /etc/inittab, /etc/init.d, /lib/modules,
-#     /boot, mkinitfs), or
+#   - the new version has an install script (.pre-install, .post-install,
+#     .pre-upgrade, .post-upgrade, .trigger ...) and is not on SCRIPT_ALLOW (an
+#     allowlisted script still counts when it names the boot setup), or
+#   - a file of the new version fires an installed apk trigger
+#     (/lib/apk/db/triggers) whose owner is not on TRIGGER_ALLOW, or
 #   - its .apk is missing, has another name or version, or cannot be read.
 # Paths are compared after the symlinks of the folders are resolved inside the
 # root (a /usr merge: /lib -> usr/lib).
+import fnmatch
 import os
 import re
 import struct
@@ -64,8 +66,8 @@ PREFIXES = ["/lib/modules", "/lib/firmware", "/usr/lib/modules", "/usr/lib/firmw
             "/etc/runlevels/sysinit", "/etc/runlevels/boot", "/lib/rc", "/usr/libexec/rc",
             # what the boot services read (udev, modules, sysctl) and every service file
             "/etc/udev", "/lib/udev", "/usr/lib/udev", "/etc/modprobe.d", "/lib/modprobe.d",
-            "/usr/lib/modprobe.d", "/etc/modules-load.d", "/usr/lib/modules-load.d", "/etc/sysctl.d",
-            "/usr/lib/sysctl.d", "/etc/init.d", "/etc/conf.d"]
+            "/usr/lib/modprobe.d", "/etc/modules-load.d", "/lib/modules-load.d", "/usr/lib/modules-load.d",
+            "/etc/sysctl.d", "/lib/sysctl.d", "/usr/lib/sysctl.d", "/etc/init.d", "/etc/conf.d"]
 FIXED = ["/sbin/init", "/etc/inittab", "/sbin/openrc", "/sbin/openrc-run", "/etc/rc.conf", "/etc/fstab",
          "/etc/modules", "/etc/sysctl.conf", "/sbin/mount", "/bin/mount", "/sbin/fsck", "/sbin/e2fsck",
          "/sbin/fsck.ext4", "/sbin/swapon", "/sbin/modprobe", "/sbin/depmod", "/bin/sh"]
@@ -76,6 +78,16 @@ SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade"
 SCRIPT_RE = re.compile(r"rc-update|/etc/runlevels|/etc/inittab|/etc/init\.d|/etc/conf\.d|/lib/modules|/boot\b|mkinitfs"
                        r"|/etc/fstab|/etc/rc\.conf|/etc/modules|modprobe\.d|modules-load\.d|/etc/udev|depmod|sysctl")
 MARKER = "usr/share/tsx/restart-class/"
+# The reviewed allowlists (owner 2026-11-20, Q15: a package that runs install scripts or triggers counts as the
+# restart class unless it is on a reviewed allowlist). A change of either list needs a review.
+#   SCRIPT_ALLOW: pending packages whose own install scripts do not count (empty: every script counts).
+#   TRIGGER_ALLOW: installed packages whose apk trigger only rebuilds a cache that the boot does not read: the
+#   applet links of busybox (/bin, /sbin, /usr/bin, /usr/sbin), the CA bundle, the dbus configuration reload, the
+#   glib/gio/gtk module and schema caches, the font, MIME, desktop and icon caches. A trigger of any other installed
+#   package (kmod's depmod, eudev's udev rules, ...) counts.
+SCRIPT_ALLOW = frozenset()
+TRIGGER_ALLOW = frozenset(["busybox", "ca-certificates", "dbus", "glib", "fontconfig", "shared-mime-info",
+                           "desktop-file-utils", "gtk-update-icon-cache", "gdk-pixbuf", "hicolor-icon-theme"])
 WORD_RE = re.compile(r"[A-Za-z0-9_./+-]+")
 MAX_SCRIPT = 1 << 20
 
@@ -328,7 +340,9 @@ def owned_files(dbpath):
     with open(dbpath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.rstrip("\n")
-            if line.startswith("P:"):
+            if line == "":
+                pkg = None
+            elif line.startswith("P:"):
                 pkg = line[2:]
                 owned.setdefault(pkg, [])
                 cur = ""
@@ -337,6 +351,43 @@ def owned_files(dbpath):
             elif line.startswith("R:") and pkg is not None:
                 owned[pkg].append("/" + (cur + "/" if cur else "") + line[2:])
     return owned
+
+
+def triggers(dbdir):
+    """[(owner package, [patterns])] of the installed apk triggers (/lib/apk/db/triggers: "CHECKSUM DIR..."; the
+    owner is the package whose C: line in the installed database has that checksum; C: comes before P:)"""
+    tpath = os.path.join(dbdir, "triggers")
+    if not os.path.exists(tpath):
+        return []
+    byc, c = {}, None
+    with open(os.path.join(dbdir, "installed"), "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line == "":
+                c = None
+            elif line.startswith("C:"):
+                c = line[2:]
+            elif line.startswith("P:") and c:
+                byc[c] = line[2:]
+    out = []
+    with open(tpath, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            w = line.split()
+            if len(w) >= 2:
+                out.append((byc.get(w[0], "unknown (%s)" % w[0]), w[1:]))
+    return out
+
+
+def trigger_hit(path, trigs):
+    """the owner of a trigger that a file at path fires (its folder matches a pattern), or None"""
+    for d in {os.path.dirname(path), os.path.dirname(resolve_member(path))}:
+        for owner, pats in trigs:
+            for pat in pats:
+                if fnmatch.fnmatchcase(d, pat) or fnmatch.fnmatchcase(d, resolve(pat.rstrip("*").rstrip("/") or "/") +
+                                                                       ("/*" if pat.endswith("*") else "")):
+                    if owner not in TRIGGER_ALLOW:
+                        return owner, pat
+    return None
 
 
 def owner_reason(paths, files, prefixes):
@@ -348,7 +399,7 @@ def owner_reason(paths, files, prefixes):
     return None
 
 
-def classify(path, name, version, files, prefixes):
+def classify(path, name, version, files, prefixes, trigs=()):
     """None (plain) or the reason why the fetched package is of the restart class"""
     if not os.path.isfile(path):
         return "no fetched package file"
@@ -371,6 +422,8 @@ def classify(path, name, version, files, prefixes):
                 hit = SCRIPT_RE.search(body)
                 if hit:
                     return "its %s names %s" % (n, hit.group(0))
+                if name not in SCRIPT_ALLOW:
+                    return "it has an install script (%s) and is not on the script allowlist" % n
                 continue
             if n.startswith(".") and "/" not in n:
                 continue
@@ -383,6 +436,9 @@ def classify(path, name, version, files, prefixes):
             for q in (a, r):
                 if q in files or under(q, prefixes):
                     return "its file %s is on the boot path" % a
+            th = trigger_hit(a, trigs)
+            if th:
+                return "its file %s fires the trigger of %s (%s), which is not on the trigger allowlist" % (a, th[0], th[1])
     if info.get("pkgname") != name or info.get("pkgver") != version:
         return "the fetched file is %s %s, not %s %s" % (info.get("pkgname"), info.get("pkgver"), name, version)
     return None
@@ -440,6 +496,7 @@ def main(argv):
         files, prefixes, svcs = boot_path(services)
         print("boot path: %d files, services: %s" % (len(files), " ".join(svcs)))
         owned = owned_files(host("/lib/apk/db/installed"))
+        trigs = triggers(host("/lib/apk/db"))
         decision = 0
         for w in wants:
             if "=" not in w:
@@ -449,7 +506,7 @@ def main(argv):
             if why is None:
                 try:
                     why = classify(os.path.join(fetchdir, "%s-%s.apk" % (name, version)), name, version,
-                                   files, prefixes)
+                                   files, prefixes, trigs)
                 except (OSError, tarfile.TarError, EOFError, ValueError) as e:
                     why = "its file list cannot be read (%s)" % e
             if why:
