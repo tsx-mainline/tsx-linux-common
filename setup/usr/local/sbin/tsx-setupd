@@ -143,7 +143,11 @@ LED bar, the key LEDs or the lights of the panel app. It uses the backends
 of the overlay and of the Home Assistant entities: tsx-panelctl (through the
 helper commands "panel-state" and "panel") for the live values, and
 tsx-config (set and apply) for the times. A control shows only when the
-panel has the part (`tsx-panelctl state`).
+panel has the part (`tsx-panelctl state`). A backlight value while the light
+sensor is on also turns Auto brightness off: tsx-panelctl saves
+AUTO_BRIGHTNESS=off in panel.conf. The answer then has the revisions before
+and after and the new AUTO_BRIGHTNESS, so that the page keeps its form and
+shows the new value (see _panel_backlight).
 
 Env overrides for host tests (tests/test-setup.sh): TSX_SETUP_PORT,
 TSX_SETUP_CONF, TSX_HW_CONF, TSX_RUN_DIR, TSX_CONFIG_BIN, TSX_SETUP_HELPER_REQ,
@@ -1209,12 +1213,60 @@ def _panel_setting(key, val):
     return 200, {"ok": True, "revision_before": before, "revision": tcfg_rev()}
 
 
+# The longest wait of a backlight change for the change of panel.conf (see
+# _panel_backlight), and the time between two reads of the revision.
+BACKLIGHT_AUTO_WAIT = 5.0
+BACKLIGHT_AUTO_POLL = 0.2
+
+
+def _als_auto_on():
+    """True when the light service says "auto on" (als.state in RUN_DIR)."""
+    try:
+        with open(os.path.join(RUN_DIR, "als.state"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("auto "):
+                    return line.split()[1:2] == ["on"]
+    except (OSError, UnicodeDecodeError):
+        pass
+    return False
+
+
+def _panel_backlight(pct):
+    """A backlight value of the Panel section. With Auto brightness on, it is
+    a manual level: tsx-panelctl also runs "tsx-als auto off", which saves
+    AUTO_BRIGHTNESS=off in panel.conf. That happens later, in the daemon of
+    tsx-panelctl. So wait up to BACKLIGHT_AUTO_WAIT seconds for the revision
+    of panel.conf to change. Then the answer has the revision before and
+    after (as _panel_setting) and the new AUTO_BRIGHTNESS, and the page keeps
+    its form and shows the value. Without that, the next save of the page
+    was refused (409) and the select showed the old value. With auto off, or
+    without a light sensor, nothing changes in panel.conf, and the answer is
+    the one of _panel_send."""
+    auto = _als_auto_on()
+    before = tcfg_rev() if auto else None
+    code, obj = _panel_send("brightness-pct %d" % pct)
+    if code != 200 or before is None:
+        return code, obj
+    rev = before
+    deadline = time.monotonic() + BACKLIGHT_AUTO_WAIT
+    while time.monotonic() < deadline:
+        time.sleep(BACKLIGHT_AUTO_POLL)
+        rev = tcfg_rev()
+        if rev is not None and rev != before:
+            break
+    if rev is None or rev == before:
+        return code, obj    # no change seen: the refresh of the page shows the reload notice if one comes later
+    _invalidate_configured_cache()
+    return code, dict(obj, revision_before=before, revision=rev,
+                      fields={"AUTO_BRIGHTNESS": tcfg_show().get("AUTO_BRIGHTNESS", "")})
+
+
 def panel_set(control, value):
     """One change of a live control. Returns (HTTP status, JSON object)."""
     if control == "screen" and isinstance(value, bool):
         return _panel_send("blank off" if value else "blank on")
     if control == "backlight" and _int(value, 1, 100) is not None:
-        return _panel_send("brightness-pct %d" % _int(value, 1, 100))
+        return _panel_backlight(_int(value, 1, 100))
     if control == "volume" and _int(value, 0, 100) is not None:
         return _panel_send("volume %d" % _int(value, 0, 100))
     if control == "mute" and isinstance(value, bool):
@@ -2376,7 +2428,19 @@ a.btn { display:inline-block; text-align:center; text-decoration:none; box-sizin
       if (r.status !== 200) { panelStatus("bad", (r.body && r.body.error) || "Not done. Try again."); return; }
       panelStatus("ok", "Done.");
       // A time is a setting of panel.conf: keep the form if nothing else changed it.
-      if (r.body && r.body.revision && state && r.body.revision_before === state.revision) state.revision = r.body.revision;
+      var own = !!(r.body && r.body.revision && state && r.body.revision_before === state.revision);
+      if (own) state.revision = r.body.revision;
+      // A backlight value with Auto brightness on also saved AUTO_BRIGHTNESS
+      // (fields): show the new value. A field that the user changed and did
+      // not save keeps the change of the user.
+      if (own && r.body.fields && initial) {
+        $("form").querySelectorAll("[name]").forEach(function(el){
+          if (el.disabled || !Object.prototype.hasOwnProperty.call(r.body.fields, el.name)) return;
+          var v = String(r.body.fields[el.name]);
+          if (el.value === initial[el.name]) el.value = v;
+          initial[el.name] = v;
+        });
+      }
       setTimeout(loadPanel, 800);
     }).catch(function(){ panelBusy--; panelStatus("bad", "network error; try again"); });
   }
