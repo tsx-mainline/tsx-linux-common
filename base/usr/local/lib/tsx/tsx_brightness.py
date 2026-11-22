@@ -1,31 +1,50 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """tsx_brightness: the learning brightness curve of the panels.
 
-The curve maps the ambient light to a backlight level. It is a list of
-control points in (x, level). x is log10(1 + lux). The level between two
-points is linear in x, and it stays flat before the first and after the
-last point. The curve starts as the fixed curve of the board. A manual
-change of the brightness that the user holds for a while becomes a user
-point of the curve, so the panel remembers it.
+The curve maps the ambient light to a backlight level. x is log10(1 + lux).
+The start curve comes from the board: a list of (lux, level) points. Between
+two points the level is linear in x, or, for a board that asks for it, it
+follows the monotone cubic spline in lux of the Android 9 automatic
+brightness (AndroidSpline). Before the first and after the last point the
+level is flat. A manual change of the brightness that the user holds for a
+while becomes a user point, so the panel remembers it.
 
-The method follows the Android mapping strategy (frameworks/base,
-BrightnessMappingStrategy: addUserDataPoint, insertControlPoint,
-smoothCurve), which is Apache-2.0. This file reimplements the idea from its
-description and copies no code. The rule that a new point replaces the old
-points near it follows wluma (ISC). See docs/adaptive-brightness.md.
+The ideas follow the Android mapping strategy (frameworks/base,
+BrightnessMappingStrategy: SimpleMappingStrategy, addUserDataPoint,
+getAdjustedCurve with its gamma, android.util.Spline), which is Apache-2.0.
+This file reimplements the ideas from their description and copies no code.
+The rule that a new point replaces the old points near it follows wluma
+(ISC). See docs/adaptive-brightness.md.
 
-Rules:
-- A new user point replaces every point within MERGE_DIST of it (a share of
-  the x range of the curve). The first and the last base point stay.
-- The base points near the new point move by a part of the change, so the
-  curve bends in a smooth way (SPREAD).
-- The curve never goes down when the light goes up. A darker point pulls
-  the points on its left down to its level. A brighter point lifts the
-  points on its right up to its level.
+Rules of the learned curve:
+- A user point says: at this light, the user wants this level. It has a
+  ratio r = ln(user level / start level). The learned curve is
+  start level x e^r, so the curve keeps the shape of the start curve and
+  moves up or down around the point (in log level, as the gamma of Android).
+- r is a function of the start level, not of the light. Between two user
+  points r changes linearly in ln(start level). Beyond the outer points it
+  fades to 0. So the curve never goes down when the light goes up: the start
+  curve never goes down, and the user points never disagree (next rule).
+- A new user point removes every older point within MERGE_DIST of it (a
+  share of the x range of the start curve), and every older point that
+  disagrees with it: an older point at a lower start level with a higher
+  level, at a higher start level with a lower level, or at the same start
+  level (within SAME_LEVEL, 1 percent: a flat part of the start curve has
+  one level).
+- The fade ends SPREAD * MERGE_DIST of the x range away from the point. On
+  the side where the fade would make the curve flatter (below a point that
+  is darker than the start curve, above a point that is brighter), the fade
+  is longer when needed, so the curve keeps at least MIN_SLOPE of the slope
+  of the start curve (in log level). A dark-room point therefore does not
+  lift the bright end, and a bright-room point lowers the dark end by less
+  than the bright end: the dim end stays dimmer than the bright end.
+- The level stays between the level limits.
 - At most MAX_POINTS user points stay. The oldest one goes first.
 - The user points are in a file (a share of the maximum level and the lux),
-  so they survive a reboot. The curve is rebuilt from the base and the
-  points in their time order.
+  so they survive a reboot. The curve is rebuilt from the start curve and
+  the points in their time order, with the rules above. The file also has
+  its "basis" (the top level and the lux scale when it was saved), so a
+  daemon can convert the points when the scale changes (Curve.load_json).
 
 The Learner class watches the files of tsx-idled in /run/tsx. It turns a
 slider offset that stays unchanged for HOLD_S seconds into a user point. Only
@@ -47,7 +66,10 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import tsx_conf  # noqa: E402  (the layers of kiosk.conf: defaults, board, user)
 
 MERGE_DIST = 0.12     # share of the x range: a new point replaces points this close
-SPREAD = 3.0          # base points within SPREAD * MERGE_DIST move by a part of the change
+SPREAD = 3.0          # the change of a point fades out within SPREAD * MERGE_DIST of the x range
+MIN_SLOPE = 0.5       # where the fade flattens the curve, it keeps this share of its slope (log level)
+MIN_FADE = 0.1        # the shortest fade, in ln(level): no step in the level at the end of a flat part
+SAME_LEVEL = 0.01     # start levels closer than this in ln(level) (1 percent) count as the same level
 MAX_POINTS = 12       # user points kept
 HOLD_S = 8.0          # seconds that a slider offset must stay unchanged
 GRACE_S = 20.0        # no learning in the first seconds after the daemon starts
@@ -154,60 +176,142 @@ class Steady:
         self.samples.clear()
 
 
-class Curve:
-    """Base points plus user points. All levels are floats. level_at() gives
-    the level for an x. The caller rounds it."""
+def parse_curve(text):
+    """The "lux:level lux:level ..." pairs of ALS_CURVE as (lux, level)
+    floats, ascending in lux. A pair that does not parse, or a negative
+    value, is skipped."""
+    out = []
+    for pair in (text or "").split():
+        try:
+            lux, lvl = pair.split(":")
+            lux, lvl = float(lux), float(lvl)
+        except ValueError:
+            continue
+        if lux >= 0 and lvl >= 0 and math.isfinite(lux) and math.isfinite(lvl):
+            out.append((lux, lvl))
+    return sorted(out)
 
-    def __init__(self, base, lmin, lmax, max_points=MAX_POINTS):
-        """base: (lux, level) pairs, lux ascending. lmin, lmax: level limits."""
+
+class AndroidSpline:
+    """The interpolation of the Android 9 automatic brightness between the
+    points of config_autoBrightnessLevels and ...LcdBacklightValues
+    (SimpleMappingStrategy builds android.util.Spline.createSpline over the
+    lux and the levels). With levels that never go down, that is a monotone
+    cubic Hermite spline in lux: the tangents are the mean of the two
+    secants (the secant at the ends), 0 at both ends of a flat part, and cut
+    so that hypot(a, b) <= 3 (Fritsch-Carlson). Otherwise it is linear in
+    lux. Before the first and after the last point the level is flat. This
+    reimplements the method and copies no code. Android computes in 32-bit
+    floats and rounds the result; the difference is far below one level."""
+
+    def __init__(self, lux, levels):
+        if len(lux) != len(levels) or len(lux) < 2:
+            raise ValueError("at least two points")
+        if any(b <= a for a, b in zip(lux, lux[1:])):
+            raise ValueError("the lux values must go up")
+        self.lux, self.lvl = [float(v) for v in lux], [float(v) for v in levels]
+        n = len(self.lux)
+        self.linear = any(b < a for a, b in zip(self.lvl, self.lvl[1:]))
+        d = [(self.lvl[i + 1] - self.lvl[i]) / (self.lux[i + 1] - self.lux[i]) for i in range(n - 1)]
+        m = [0.0] * n
+        m[0], m[-1] = d[0], d[-1]
+        for i in range(1, n - 1):
+            m[i] = (d[i - 1] + d[i]) * 0.5
+        for i in range(n - 1):
+            if d[i] == 0.0:
+                m[i] = m[i + 1] = 0.0
+            else:
+                a, b = m[i] / d[i], m[i + 1] / d[i]
+                h = math.hypot(a, b)
+                if h > 3.0:
+                    m[i] *= 3.0 / h
+                    m[i + 1] *= 3.0 / h
+        self.m = m
+
+    def __call__(self, lux):
+        xs, ys = self.lux, self.lvl
+        if lux <= xs[0]:
+            return ys[0]
+        if lux >= xs[-1]:
+            return ys[-1]
+        i = 0
+        while lux >= xs[i + 1]:
+            i += 1
+        if lux == xs[i]:
+            return ys[i]
+        h = xs[i + 1] - xs[i]
+        t = (lux - xs[i]) / h
+        if self.linear:
+            return ys[i] + (ys[i + 1] - ys[i]) * t
+        return ((ys[i] * (1 + 2 * t) + h * self.m[i] * t) * (1 - t) * (1 - t)
+                + (ys[i + 1] * (3 - 2 * t) + h * self.m[i + 1] * (t - 1)) * t * t)
+
+
+class Curve:
+    """The start curve plus user points. All levels are floats. level_at()
+    gives the level for an x. The caller rounds it."""
+
+    SAMPLES = 4           # extra points of control_points() in a part that the user points change
+    scale = None          # the lux scale of the daemon (ALS_SCALE), for the "basis" of the file; None: unknown
+
+    def __init__(self, base, lmin, lmax, max_points=MAX_POINTS, spline=False):
+        """base: (lux, level) pairs. lmin, lmax: level limits. spline: the
+        start curve follows AndroidSpline in lux, else it is linear in x."""
         if not base:
             raise ValueError("no base points")
         self.lmin, self.lmax = float(lmin), float(max(lmax, lmin))
         self.base = sorted((lux_to_x(lux), float(lvl)) for lux, lvl in base)
         self.span = max(self.base[-1][0] - self.base[0][0], 0.5)
+        self.spline = None
+        if spline and len(self.base) >= 2:
+            self.spline = AndroidSpline([x_to_lux(x) for x, _l in self.base], [lvl for _x, lvl in self.base])
         self.max_points = max_points
-        self.user = []        # [x, level, time], oldest first
+        self.user = []        # [x, level, time], oldest first; they never disagree
+        self.ratios = []      # (u, r): u = ln(start level), r = ln(level / start level), ascending u
+        self.fade = (1.0, 1.0)
         self.pts = []
         self.rebuild()
 
     # -- evaluate
+    def _clamp(self, lvl):
+        return min(self.lmax, max(self.lmin, lvl))
+
+    def base_at(self, x):
+        """The start curve at x, inside the level limits."""
+        if self.spline:
+            return self._clamp(self.spline(x_to_lux(x)))
+        return self._clamp(self._eval(self.base, x))
+
+    def ratio_at(self, u):
+        """r for the start level e^u."""
+        rs = self.ratios
+        if not rs:
+            return 0.0
+        if u <= rs[0][0]:
+            return rs[0][1] * max(0.0, 1.0 - (rs[0][0] - u) / self.fade[0])
+        if u >= rs[-1][0]:
+            return rs[-1][1] * max(0.0, 1.0 - (u - rs[-1][0]) / self.fade[1])
+        for i in range(1, len(rs)):
+            if u <= rs[i][0]:
+                (u0, r0), (u1, r1) = rs[i - 1], rs[i]
+                return r0 + (r1 - r0) * (u - u0) / (u1 - u0)
+        return rs[-1][1]
+
     def level_at(self, x):
-        return self._eval(self.pts, x)
+        b = self.base_at(x)
+        if not self.ratios:
+            return b
+        u = math.log(max(b, 1e-9))
+        return self._clamp(math.exp(u + self.ratio_at(u)))
 
     def level_for_lux(self, lux):
         return self.level_at(lux_to_x(lux))
 
     def control_points(self):
-        """The curve as (lux, level) pairs."""
+        """The curve as (lux, level) pairs: the points of the start curve and
+        the user points, and more points where the curve is not linear in x
+        between them (a part that the user points change, a spline)."""
         return [(x_to_lux(x), lvl) for x, lvl in self.pts]
-
-    # -- change
-    def _clamp(self, lvl):
-        return min(self.lmax, max(self.lmin, lvl))
-
-    def _insert(self, pts, x, level):
-        """Put one user point into the point list `pts` (a list of
-        [x, level, is_user]) with the rules of the module header."""
-        prior = self._eval(pts, x)
-        dist = MERGE_DIST * self.span
-        # The first and the last base point stay: they hold the ends.
-        pts[:] = [p for i, p in enumerate(pts)
-                  if abs(p[0] - x) >= dist or (not p[2] and i in (0, len(pts) - 1))]
-        delta = level - prior
-        reach = SPREAD * dist
-        for p in pts:
-            if not p[2]:
-                w = max(0.0, 1.0 - abs(p[0] - x) / reach)
-                p[1] += delta * w
-        pts.append([x, level, True])
-        pts.sort(key=lambda p: p[0])
-        for p in pts:
-            p[1] = self._clamp(p[1])
-        idx = next(i for i, p in enumerate(pts) if p[2] and p[0] == x)
-        for i in range(idx + 1, len(pts)):
-            pts[i][1] = max(pts[i][1], pts[i - 1][1])
-        for i in range(idx - 1, -1, -1):
-            pts[i][1] = min(pts[i][1], pts[i + 1][1])
 
     @staticmethod
     def _eval(pts, x):
@@ -222,21 +326,58 @@ class Curve:
                 return y0 if x1 <= x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
         return pts[-1][1]
 
+    # -- change
+    def _log_base(self, x):
+        return math.log(max(self.base_at(x), 1e-9))
+
+    def _accept(self, user, x, level, when):
+        """user plus the new point, with the rules of the module header."""
+        dist = MERGE_DIST * self.span
+        u, v = self._log_base(x), math.log(max(level, 1e-9))
+        kept = []
+        for row in user:
+            uo, vo = self._log_base(row[0]), math.log(max(row[1], 1e-9))
+            if abs(row[0] - x) < dist or abs(uo - u) < SAME_LEVEL or (uo < u and vo > v) or (uo > u and vo < v):
+                continue
+            kept.append(row)
+        kept.append([x, level, when])
+        return kept[-self.max_points:]
+
     def rebuild(self):
-        """Replay the user points on the base points."""
-        pts = [[x, self._clamp(lvl), False] for x, lvl in self.base]
-        for x, lvl, _t in self.user:
-            self._insert(pts, x, self._clamp(lvl))
-        self.pts = [(p[0], p[1]) for p in pts]
+        """The ratios and the fades from the user points."""
+        pts = sorted((self._log_base(x), math.log(max(lvl, 1e-9)), x) for x, lvl, _t in self.user)
+        self.ratios = [(u, v - u) for u, v, _x in pts]
+        if pts:
+            reach = SPREAD * MERGE_DIST * self.span
+            u0, v0, x0 = pts[0]
+            u1, v1, x1 = pts[-1]
+            r0, r1 = v0 - u0, v1 - u1
+            d0 = max(u0 - self._log_base(x0 - reach), MIN_FADE)
+            if r0 < 0:     # darker: below it the fade flattens the curve
+                d0 = max(d0, -r0 / (1.0 - MIN_SLOPE))
+            d1 = max(self._log_base(x1 + reach) - u1, MIN_FADE)
+            if r1 > 0:     # brighter: above it the fade flattens the curve
+                d1 = max(d1, r1 / (1.0 - MIN_SLOPE))
+            self.fade = (d0, d1)
+        self.pts = self._sample()
+
+    def _sample(self):
+        xs = sorted(set([x for x, _l in self.base] + [u[0] for u in self.user]))
+        out = [(xs[0], self.level_at(xs[0]))]
+        for a, b in zip(xs, xs[1:]):
+            ends = (self.level_at(a), self.level_at((a + b) / 2), self.level_at(b))
+            linear = abs(ends[1] - (ends[0] + ends[2]) / 2) < 1e-6
+            if self.spline or not linear or any(
+                    abs(lvl - self.base_at(xx)) > 1e-9 for lvl, xx in zip(ends, (a, (a + b) / 2, b))):
+                for k in range(1, self.SAMPLES + 1):
+                    xx = a + (b - a) * k / (self.SAMPLES + 1)
+                    out.append((xx, self.level_at(xx)))
+            out.append((b, self.level_at(b)))
+        return out
 
     def add_user_point(self, x, level, when=None):
         """Learn: at x the user wants `level`."""
-        level = self._clamp(float(level))
-        dist = MERGE_DIST * self.span
-        self.user = [u for u in self.user if abs(u[0] - x) >= dist]
-        self.user.append([x, level, time.time() if when is None else when])
-        while len(self.user) > self.max_points:
-            self.user.pop(0)
+        self.user = self._accept(self.user, x, self._clamp(float(level)), time.time() if when is None else when)
         self.rebuild()
 
     def reset(self):
@@ -246,27 +387,71 @@ class Curve:
     # -- save and load
     def to_json(self):
         span = self.lmax if self.lmax > 0 else 1.0
-        return json.dumps({"version": SAVE_VERSION, "points": [
+        basis = {"top": round(span, 3)}
+        if self.scale:
+            basis["scale"] = round(float(self.scale), 5)
+        return json.dumps({"version": SAVE_VERSION, "basis": basis, "points": [
             {"lux": round(x_to_lux(x), 3), "frac": round(lvl / span, 5), "t": int(t)}
             for x, lvl, t in self.user]}, indent=1) + "\n"
 
-    def load_json(self, text):
+    @staticmethod
+    def _positive(val):
+        try:
+            val = float(val)
+        except (TypeError, ValueError):
+            return None
+        return val if 0 < val <= 1e6 and math.isfinite(val) else None
+
+    def load_json(self, text, legacy=None):
         """Read the points of to_json(). A file that does not parse, or an
-        unknown version, leaves the curve as it is. Returns the count."""
+        unknown version, leaves the curve as it is. The points are added in
+        their time order with the rules of add_user_point. Returns the count
+        that stays.
+
+        "basis" of the file (optional; readers before it ignore it): "top",
+        the top level that "frac" is a share of, and "scale", the lux scale
+        of the daemon when it saved. "frac" stays a share of the top level of
+        this curve. When the file and this curve (Curve.scale) both name a
+        scale and they differ, the lux of each point is converted, so a
+        point stays at the same light.
+
+        legacy: {"top": T, "scale": S} of a daemon whose files have no scale
+        in their basis (written before the basis existed). Then "frac" is a
+        share of T (the top of the file, when it names one), so the level is
+        kept, and the lux is converted from S to Curve.scale. Sets
+        self.converted when a point changed, so the caller saves the file
+        once with the new basis."""
+        self.converted = False
         try:
             data = json.loads(text)
             if data.get("version") != SAVE_VERSION:
                 return 0
+            basis = data.get("basis") if isinstance(data.get("basis"), dict) else {}
+            ftop, fscale = self._positive(basis.get("top")), self._positive(basis.get("scale"))
+            absolute = legacy is not None and fscale is None
+            if absolute:
+                ftop = ftop or self._positive(legacy.get("top"))
+                fscale = self._positive(legacy.get("scale"))
+            factor = 1.0
+            cur = self._positive(self.scale)
+            if cur and fscale and abs(cur / fscale - 1.0) > 1e-9:
+                factor = cur / fscale
             rows = []
             for row in data["points"]:
                 lux, frac, when = float(row["lux"]), float(row["frac"]), float(row.get("t", 0))
                 if not (0 <= lux <= 1e6 and 0 < frac <= 1.0):
                     continue
-                rows.append([lux_to_x(lux), frac * self.lmax, when])
+                level = frac * (ftop if absolute and ftop else self.lmax)
+                rows.append([lux_to_x(min(1e6, lux * factor)), self._clamp(level), when])
+            if rows and (factor != 1.0 or (absolute and ftop and abs(ftop - self.lmax) > 1e-9)):
+                self.converted = True
         except (ValueError, KeyError, TypeError, AttributeError):
             return 0
         rows.sort(key=lambda r: r[2])
-        self.user = rows[-self.max_points:]
+        user = []
+        for x, lvl, when in rows:
+            user = self._accept(user, x, lvl, when)
+        self.user = user
         self.rebuild()
         return len(self.user)
 
@@ -343,11 +528,18 @@ class Learner:
                 return val
         return None
 
-    def load(self):
+    def load(self, legacy=None):
+        """Load the points. legacy: see Curve.load_json. A file that was
+        converted is saved again at once, with the basis of this curve, so
+        the conversion runs only once."""
         text = read_text(self.path)
-        n = self.curve.load_json(text) if text else 0
+        n = self.curve.load_json(text, legacy) if text else 0
         if n:
             print("tsx-brightness: %d learned point(s) from %s" % (n, self.path), file=sys.stderr, flush=True)
+        if n and getattr(self.curve, "converted", False):
+            self.save()
+            print("tsx-brightness: the points are converted to the top level %g and the lux scale %s, saved" % (
+                self.curve.lmax, self.curve.scale), file=sys.stderr, flush=True)
         return n
 
     def save(self):
@@ -513,13 +705,7 @@ def als_daemon():
     if not lmin:
         lmin = max(1, int((lmax * 3 + 50) // 100))     # 3 percent of the top level, as tsx-idled
     lmin = min(lmin, lmax)
-    base = []
-    for pair in (shell_value(als_conf, "ALS_CURVE") or "").split():
-        try:
-            lux, lvl = pair.split(":")
-            base.append((float(lux), float(lvl)))
-        except ValueError:
-            pass
+    base = parse_curve(shell_value(als_conf, "ALS_CURVE"))
     if not base:
         full = kiosk("AUTO_BRIGHTNESS_LUX") or DEFAULT_FULL_LUX
         base = log_ramp(lmin, lmax, min(max(full, 10), 100000))

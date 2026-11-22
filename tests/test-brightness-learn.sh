@@ -19,6 +19,39 @@ bad() { echo "  FAIL: $*"; F=$((F+1)); }
 eq() { if [ "$1" = "$2" ]; then ok "$3"; else bad "$3 (got '$1', want '$2')"; fi; }
 python3 "$HERE/tests/brightness-learn-check.py" "$MOD" && ok "brightness-learn-check.py" || bad "brightness-learn-check.py"
 
+echo "== the unit-2 case: one bright-room point (758 lux, 0.30417) and the dim end"
+out=$(python3 "$HERE/tests/brightness-unit2-case.py" "$MOD"); rc=$?
+echo "  now:    $out"
+[ $rc = 0 ] && ok "the dim end stays dim with the learned point (8 lux well below 758 lux)" || bad "the curve is flat at 8 lux: $out"
+# The same case with the module before the change (commit 5ae8ce0): its monotone
+# rule pulled every point left of the user point down to its level, so 8 lux
+# stayed at the level of the point (73). This shows the bug the change fixes.
+if git -C "$HERE" cat-file -e 5ae8ce0:base/usr/local/lib/tsx/tsx_brightness.py 2>/dev/null; then
+	mkdir -p $T/oldmod
+	git -C "$HERE" show 5ae8ce0:base/usr/local/lib/tsx/tsx_brightness.py > $T/oldmod/tsx_brightness.py
+	git -C "$HERE" show 5ae8ce0:base/usr/local/lib/tsx/tsx_conf.py > $T/oldmod/tsx_conf.py
+	out=$(python3 "$HERE/tests/brightness-unit2-case.py" $T/oldmod/tsx_brightness.py); rc=$?
+	echo "  before: $out"
+	[ $rc = 1 ] && [ "$(echo "$out" | tr ' ' '\n' | sed -n 's/^8://p')" = 73 ] \
+		&& ok "the module before the change gives the flat curve of unit 2 (8 lux = 73)" || bad "the old module: $out (rc $rc)"
+	# a file with the new "basis" key: the module before the change reads its points
+	python3 - "$MOD" $T/oldmod/tsx_brightness.py <<'PY' && ok "the module before the change reads a file with a basis" || bad "the old module cannot read a file with a basis"
+import importlib.util, sys
+def mod(path, name):
+    spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+new, old = mod(sys.argv[1], "tbn"), mod(sys.argv[2], "tbo")
+c = new.Curve(new.log_ramp(40, 240, 500), 16, 255); c.scale = 4.0
+c.add_user_point(new.lux_to_x(30), 90, 1); c.add_user_point(new.lux_to_x(600), 150, 2)
+text = c.to_json()
+assert '"basis"' in text
+o = old.Curve(old.log_ramp(40, 240, 500), 16, 255)
+assert o.load_json(text) == 2, "count"
+assert abs(o.level_for_lux(30) - 90) < 0.01 and abs(o.level_for_lux(600) - 150) < 0.01, (o.level_for_lux(30), o.level_for_lux(600))
+PY
+else
+	echo "  SKIPPED: no git history (5ae8ce0) for the old module"
+fi
+
 echo "== als-daemon (the made-up board)"
 . "$HERE/tests/lib/board.sh"
 R=$T/run; mkdir -p $R $T/data
