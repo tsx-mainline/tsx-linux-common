@@ -413,6 +413,25 @@ grep -qx 'ALS_AUTO="1"' "$FX/run/tsx/als.panel" && ok "AUTO_BRIGHTNESS=on -> ALS
 for k in AUTO_BRIGHTNESS ALS_SCALE; do TSX_CONF="$CFG" busybox sh "$SCRIPT" unset $k >/dev/null; done; applyp
 [ ! -e "$FX/run/tsx/als.panel" ] && ok "both keys unset: als.panel removed" || bad "als.panel left behind"
 
+echo "== AUTO_BRIGHTNESS back on (the setup page, a set by hand): the fixed level and the offset of tsx-idled go =="
+BR="$FX/run/tsx/brightness" BO="$FX/run/tsx/brightness-offset"
+fixed() { echo 16 > "$BR"; echo 40 > "$BO"; }
+gone() { [ ! -e "$BR" ] && [ ! -e "$BO" ]; }
+kept() { [ "$(cat "$BR" 2>/dev/null)" = 16 ] && [ "$(cat "$BO" 2>/dev/null)" = 40 ]; }
+rm -f "$FX/run/tsx/als.panel"; fixed; set_ AUTO_BRIGHTNESS off >/dev/null; applyp
+kept && ok "the first apply (no als.panel yet) keeps the fixed level" || bad "first apply removed the fixed level"
+applyp; kept && ok "an apply with AUTO_BRIGHTNESS=off unchanged keeps the fixed level" || bad "unchanged off removed it"
+set_ AUTO_BRIGHTNESS on >/dev/null; applyp
+gone && ok "AUTO_BRIGHTNESS off -> on removes the fixed level and the offset" || bad "off -> on kept: $(ls "$FX/run/tsx" | grep '^brightness' | tr '\n' ' ')"
+fixed; applyp; kept && ok "an apply with AUTO_BRIGHTNESS=on unchanged keeps a fixed level (a front key, a set from before)" || bad "unchanged on removed it"
+set_ AUTO_BRIGHTNESS off >/dev/null; applyp; kept && ok "AUTO_BRIGHTNESS on -> off keeps the fixed level (the Backlight number sets it first)" || bad "on -> off removed it"
+TSX_CONF="$CFG" busybox sh "$SCRIPT" unset AUTO_BRIGHTNESS >/dev/null; applyp
+gone && ok "AUTO_BRIGHTNESS off -> not set (the default, on) removes the fixed level and the offset" || bad "off -> default kept it"
+set_ AUTO_BRIGHTNESS off >/dev/null; applyp; fixed
+printf 'ALS=no\nREASON=FAKE-100 no light sensor\n' > "$FX/run/tsx/hw.conf"; set_ AUTO_BRIGHTNESS on >/dev/null 2>&1; applyp
+kept && ok "a panel without a light sensor (hw.conf ALS=no): nothing is removed" || bad "no sensor: the fixed level was removed"
+rm -f "$FX/run/tsx/hw.conf" "$BR" "$BO"; TSX_CONF="$CFG" busybox sh "$SCRIPT" unset AUTO_BRIGHTNESS >/dev/null; applyp
+
 echo "== a panel without a microphone or a Bluetooth module (hw.conf, REASON) =="
 CFG3="$W/panel-nopart.conf"; FX3="$W/fx-nopart"; mkdir -p "$FX3/run/tsx" "$FX3/etc"
 printf '#!/bin/sh\necho "tsx-audio $*" >> "%s/audio.log"\nexit 0\n' "$W" > "$W/bin/tsx-audio"; chmod +x "$W/bin/tsx-audio"

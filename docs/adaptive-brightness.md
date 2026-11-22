@@ -44,6 +44,18 @@ The curve is a list of points (x, level). x is `log10(1 + lux)`. Between two poi
 
 A change of the light alone never makes a point and never removes one.
 
+## A fixed level and the automatic brightness
+
+A fixed level and the automatic brightness never apply together. The "auto" line of `/run/tsx/als.state` (the Home Assistant switch "Auto brightness" and the overlay toggle) always tells which one is in charge. The code is in `tsx-panelctl` and `tsx-config`, for every family.
+
+1. A fixed level (`brightness N`, `brightness-pct P`: the Home Assistant number "Backlight", MQTT, the brightness slider on the setup page) writes `/run/tsx/brightness`. On a panel with a light sensor, while the automatic brightness is on, it also removes the offset and runs `tsx-als auto off`. So panel.conf has `AUTO_BRIGHTNESS=off`, as after the switch.
+2. `als auto on` (the switch, the overlay toggle) runs `tsx-als auto on`, then removes `/run/tsx/brightness` and `/run/tsx/brightness-offset`. The level is the curve value again. An old offset was set against the other base level and is not kept. It would also become a learned point after `HOLD_S`.
+3. `tsx-config apply` does the same when `AUTO_BRIGHTNESS` goes from `off` to `on` or to the default (the setup page, `tsx-config set` by hand).
+4. The offset (`brightness-offset`: the overlay slider, the key strip) is a step on top of the automatic level. It does not change the switch.
+5. `tsx-als auto off` keeps the fixed level that is there. After a reboot `/run/tsx/brightness` is gone. With `AUTO_BRIGHTNESS=off` the level is then the day/night level.
+
+The `tsx-als` of the xx60 already did 2 and 3 itself, and froze the level on the glass at `auto off`. The `tsx-als` of the UC-P10 and the xx70 only changes `AUTO_BRIGHTNESS`.
+
 ## Response to the light
 
 The level follows the light with two hold times and two bands. The bands are in x.

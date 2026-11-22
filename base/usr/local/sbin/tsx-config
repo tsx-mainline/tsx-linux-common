@@ -128,6 +128,10 @@
 #   /run/tsx/als.panel, which a light service in shell (tsx-als) reads in place
 #   of ALS_AUTO of /etc/tsx/als.conf, and to /run/tsx/sensors.conf for a sensor
 #   daemon of the board. `tsx-als auto` and the Home Assistant "Auto brightness" switch write this key.
+#   A change from off to on or to the default (the setup page, a set by hand)
+#   also removes the fixed level and the offset of tsx-idled
+#   (/run/tsx/brightness, brightness-offset), as "tsx-panelctl send als auto
+#   on" does, so the level follows the light again.
 # ALS_SCALE (lux = sensor lux x this; 0.01-1000; empty = 1.0 or the own
 #   calibration of the unit, for example a factor for the front glass). Apply
 #   writes it to /run/tsx/als.panel and to /run/tsx/sensors.conf. The curve
@@ -861,6 +865,7 @@ apply() {
 	# KEY="value" lines, only the keys that are set). tsx-als reads it every
 	# few seconds, so it needs no restart. AUTO_BRIGHTNESS goes in as
 	# ALS_AUTO=1|0, the name that als.conf uses.
+	ab_old=$(sed -n 's/^ALS_AUTO="\([01]\)"$/\1/p' "$RUN/als.panel" 2>/dev/null | tail -n 1)
 	{
 		ab=$(cfg_get AUTO_BRIGHTNESS) || ab=
 		if hw_missing AUTO_BRIGHTNESS >/dev/null; then hw_warn AUTO_BRIGHTNESS "$ab"; ab=; fi
@@ -869,6 +874,12 @@ apply() {
 		[ -n "$sv" ] && printf 'ALS_SCALE="%s"\n' "$(shq "$sv")"
 		true
 	} | write_override "$RUN/als.panel" 644
+	# AUTO_BRIGHTNESS from off to on or to the default: back to automatic
+	# (see AUTO_BRIGHTNESS at the top). The first apply after boot finds no
+	# als.panel and removes nothing.
+	ab_back=0
+	if [ "$ab_old" = 0 ] && ! grep -qx 'ALS_AUTO="0"' "$RUN/als.panel" 2>/dev/null \
+		&& ! hw_missing AUTO_BRIGHTNESS >/dev/null; then ab_back=1; fi
 
 	# BT_PROXY/BT_ACTIVE/BT_MAC: /run/tsx/bt.conf, world-readable (no
 	# secret). tsx-bt (root), tsx-btscan (it connects only with ACTIVE=on)
@@ -1000,6 +1011,11 @@ apply() {
 			case $svc in ''|*[!A-Za-z0-9_.-]*) log "WARNING: TSX_CONFIG_RELOAD: '$svc' is not a service name"; continue;; esac
 			if rc-service "$svc" status >/dev/null 2>&1; then rc-service "$svc" reload >/dev/null 2>&1 || true; fi
 		done
+	fi
+	# After the reload, so that the light service has the new setting.
+	if [ "$ab_back" = 1 ] && { [ -e "$RUN/brightness" ] || [ -e "$RUN/brightness-offset" ]; }; then
+		rm -f "$RUN/brightness" "$RUN/brightness-offset"
+		log "AUTO_BRIGHTNESS on: removed the fixed level and the offset of the backlight"
 	fi
 
 	# BOOT_VERBOSE=1: boot text on the LCD instead of the splash, from the

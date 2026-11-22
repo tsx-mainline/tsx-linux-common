@@ -95,6 +95,19 @@
 # absolute override, like "brightness N". "get backlight-pct" maps the level
 # of brightness.state back.
 #
+# Fixed level and automatic brightness: one of the two is in charge, and the
+# Home Assistant switch "Auto brightness" (the "auto" line of als.state)
+# shows which. "brightness N" and "brightness-pct P" are a manual choice:
+# while the automatic brightness is on (or als.state is missing on a panel
+# with a light sensor), they also run "$ALS auto off" and remove the offset.
+# That is the path of the switch, so panel.conf then has AUTO_BRIGHTNESS=off
+# (tsx-als auto saves it). "als auto on" is the way back: it runs "$ALS auto
+# on" and then removes the fixed level and the offset, so the level follows
+# the light again (a light service in shell, for example the xx60,
+# does the same itself). The offset (brightness-offset, the slider of the
+# overlay and the key strip) is a step on top of the automatic level and
+# does not change the switch.
+#
 # Panel app: a panel with the panel app (docs/panel-app.md) has no
 # tsx-idled. The app owns the screen and the backlight. "has panel-app" is
 # true while the app runs: $TSX_RUN_DIR/panel-app.state names a process that
@@ -729,6 +742,18 @@ run_detached() {
 	( setsid "$@" </dev/null >/dev/null 2>&1 3<&- & )
 }
 
+# manual_level: after a fixed level (brightness, brightness-pct), turn the
+# automatic brightness off, unless als.state already says off (see "Fixed
+# level and automatic brightness" at the top). The fixed level is already in
+# $R/brightness, so a tsx-als that freezes the level at auto off keeps it
+# (for example the xx60).
+manual_level() {
+	has_hw als || return 0
+	[ "$(get_value als-auto 2>/dev/null)" = off ] && return 0
+	rm -f "$R/brightness-offset"
+	log "als auto off (a fixed level)"; "$ALS" auto off
+}
+
 handle() {
 	cmd=$1 a1=$2 a2=$3 a3=$4 a4=$5 rest=$6
 	case "$cmd" in
@@ -776,7 +801,7 @@ handle() {
 		# The backlight in percent of the slider (see "Backlight in percent").
 		if in_range "$a1" 1 100 && [ -z "$a2$a3$a4$rest" ]; then
 			if panel_app_up; then log "brightness-pct $a1 (panel app)"; pa_send "backlight $a1"
-			else l=$(pct_to_level "$a1"); log "brightness-pct $a1 (level $l)"; echo "$l" > "$R/brightness"; fi
+			else l=$(pct_to_level "$a1"); log "brightness-pct $a1 (level $l)"; echo "$l" > "$R/brightness"; manual_level; fi
 		else reject "brightness-pct $a1 $a2 $a3 $a4 $rest"; fi;;
 	lights)
 		# The lights of the panel app: on, off, or "set BRIGHTNESS R G B"
@@ -800,10 +825,17 @@ handle() {
 	als)
 		if [ "$a1" = auto ] && { [ "$a2" = on ] || [ "$a2" = off ]; } && [ -z "$a3$a4$rest" ]; then
 			log "als auto $a2"; "$ALS" auto "$a2"
+			# On = back to automatic (see "Fixed level and automatic
+			# brightness"), also when the light service failed: then the
+			# switch shows off and the level is the day/night level. After
+			# the light service, so that its level is there sooner. An offset
+			# that was set against the day/night level would otherwise also
+			# become a learned point of the curve.
+			if [ "$a2" = on ] && has_hw als; then rm -f "$R/brightness" "$R/brightness-offset"; fi
 		else reject "als $a1 $a2 $a3 $a4 $rest"; fi;;
 	brightness)
 		if in_range "$a1" "$(bl_min)" "$(bl_max)" && [ -z "$a2$a3$a4$rest" ]; then
-			log "brightness $a1"; echo "$a1" > "$R/brightness"
+			log "brightness $a1"; echo "$a1" > "$R/brightness"; manual_level
 		else reject "brightness $a1 $a2 $a3 $a4 $rest"; fi;;
 	backlight)
 		# A level for the backlight at once, as the up and down keys give it:
