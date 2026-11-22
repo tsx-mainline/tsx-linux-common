@@ -815,6 +815,9 @@ rm -f "$RUNDIR/hw.conf"
 echo "== settings that the page sends for the light sensor =="
 out=$(call GET /setup); page=$(body_of "$out")
 case "$page" in *'id="sensors-wrap"'*'name="AUTO_BRIGHTNESS"'*'name="ALS_SCALE"'*) ok "the page has the Sensors section with AUTO_BRIGHTNESS and ALS_SCALE";; *) bad "no Sensors section";; esac
+# The default of ALS_SCALE is the board's (4 on the UC-P10, 1 elsewhere), not a fixed 1.
+case "$page" in *'name="ALS_SCALE"'*'placeholder="(default of the unit)"'*) ok "ALS_SCALE: the placeholder says the default of the unit";; *) bad "ALS_SCALE placeholder";; esac
+case "$page" in *'(default: 1)'*) bad "the page still says (default: 1)";; *) ok "no fixed (default: 1) on the page";; esac
 out=$(submit '{"KIOSK_URL":"https://ha.example.org/lovelace/0","HA_LOGIN_METHOD":"token","ALS_SCALE":"abc"}')
 [ "$(jget errors.ALS_SCALE <<<"$(body_of "$out")")" != "" ] && ok "a bad ALS_SCALE is rejected" || bad "ALS_SCALE abc accepted: $out"
 out=$(submit '{"KIOSK_URL":"https://ha.example.org/lovelace/0","HA_LOGIN_METHOD":"token","AUTO_BRIGHTNESS":"maybe"}')

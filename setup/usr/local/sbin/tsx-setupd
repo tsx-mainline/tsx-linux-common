@@ -2059,7 +2059,7 @@ a.btn { display:inline-block; text-align:center; text-decoration:none; box-sizin
           <option value="off">Off</option>
         </select>
         <label for="f-alsscale">Light sensor scale (0.01 to 1000)</label>
-        <input id="f-alsscale" name="ALS_SCALE" type="text" inputmode="decimal" placeholder="(default: 1)" maxlength="8">
+        <input id="f-alsscale" name="ALS_SCALE" type="text" inputmode="decimal" placeholder="(default of the unit)" maxlength="8">
         <label>Learned brightness</label>
         <button type="button" class="secondary" id="learn-reset">Forget the learned brightness</button>
         <div class="status" id="learn-status"></div>
