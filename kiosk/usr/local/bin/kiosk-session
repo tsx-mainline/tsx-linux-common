@@ -74,6 +74,49 @@ http://127.0.0.1:*/setup)
 	;;
 esac
 
+# Boot race 2: the kiosk starts before the network is up. After a power cycle
+# the DHCP lease can come 20 s or more after the kiosk start (the uplink port
+# comes up late). A Home Assistant page is then in the cache of its service
+# worker. It loads from the cache, cannot connect, and shows "Unable to
+# connect to Home Assistant" until its own retry, about one minute later.
+# url_wait waits until the server of KIOSK_URL answers, behind the splash, at
+# most KIOSK_URL_WAIT seconds (default 30, 0 = no wait). Any HTTP answer below
+# 500 counts. A 5xx answer (a proxy in front of a server that is not up yet)
+# or no answer: try again each second. A server that is down for good costs
+# at most the bound (plus one probe, 2 s). Then the page loads as before. The
+# local setup page has its own wait above. The probe sends no cookie and no
+# token. It does not check the certificate, because the clock can still be
+# wrong at this point (no RTC). The browser checks it.
+# The browser section below calls it, so the wait runs once, just before the
+# browser starts (sway: in the browser role, with the splash as background.
+# cage: before cage, with the framebuffer splash).
+url_wait() {
+	case "$KIOSK_URL" in http://127.0.0.1:*/setup) return 0;; http://*|https://*) ;; *) return 0;; esac
+	_max=${KIOSK_URL_WAIT:-30}
+	case "$_max" in ''|*[!0-9]*) _max=30;; esac
+	[ "$_max" -gt 0 ] || return 0
+	command -v curl >/dev/null 2>&1 || return 0
+	_say() { echo "kiosk-session: $* (uptime $(cut -d' ' -f1 /proc/uptime))" >&2; }
+	_host=${KIOSK_URL#*://}; _host=${_host%%/*}; _host=${_host##*@}
+	_t0=$(awk '{print int($1)}' /proc/uptime) _n=0
+	while :; do
+		_code=$(curl -k -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 2 "$KIOSK_URL" 2>/dev/null) || :
+		_n=$((_n + 1))
+		_el=$(($(awk '{print int($1)}' /proc/uptime) - _t0))
+		case "$_code" in
+		[1-4][0-9][0-9])
+			[ $_n -gt 1 ] && _say "$_host answered (HTTP $_code) after $_el s"
+			return 0;;
+		esac
+		if [ $_el -ge "$_max" ]; then
+			_say "$_host did not answer in $_max s (last: ${_code:-none}), loading the page anyway"
+			return 0
+		fi
+		[ $_n = 1 ] && _say "waiting up to $_max s for $_host (answer: ${_code:-none})"
+		sleep 1
+	done
+}
+
 # --- renderer selection -------------------------------------------------
 # Primary path: the display driver of the board (TSX_DISPLAY_DRM) for KMS, and
 # its GPU (TSX_RENDER_DRM) for the render node. GLES2 in cage and GPU
@@ -320,6 +363,7 @@ EOF
 fi
 
 # --- browser --------------------------------------------------------------
+url_wait
 mkdir -p "$KIOSK_PROFILE/Default"
 # Clear the "restore pages?" state after an unclean stop
 P="$KIOSK_PROFILE/Default/Preferences"

@@ -1,0 +1,155 @@
+#!/bin/bash
+# Host test for url_wait of kiosk-session: the bounded wait for the server of
+# KIOSK_URL before the browser starts (the boot race where a Home Assistant
+# page loads from its cache before the network is up and shows "Unable to
+# connect"). The test cuts the function out of the script and runs it with a
+# fake curl that gives a list of HTTP codes, then with the real curl against a
+# local server and a closed port. It also checks where kiosk-session calls it
+# and the default in kiosk.conf.
+# Usage: tests/test-kiosk-url-wait.sh
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib/paths.sh"
+SESSION=$(P usr/local/bin/kiosk-session)
+DEFAULTS=$(P usr/local/share/tsx/defaults/kiosk.conf)
+T=$(mktemp -d)
+SRV=
+trap '[ -n "$SRV" ] && kill $SRV 2>/dev/null; rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*"; exit 1; }
+ok() { echo "ok: $*"; }
+
+sed -n '/^url_wait() {$/,/^}$/p' "$SESSION" > "$T/fn.sh"
+[ "$(wc -l < "$T/fn.sh")" -gt 15 ] || fail "cannot cut url_wait out of kiosk-session"
+sh -n "$T/fn.sh" || fail "url_wait: syntax error"
+
+# The fake curl: it prints the first code of $T/codes and drops it. The last
+# code stays. Each call adds one line to $T/calls.
+mkdir -p "$T/bin"
+cat > "$T/bin/curl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$FAKE/calls"
+c=$(head -n 1 "$FAKE/codes")
+[ "$(wc -l < "$FAKE/codes")" -gt 1 ] && sed -i 1d "$FAKE/codes"
+printf '%s' "$c"
+[ "$c" = 000 ] && exit 7
+exit 0
+EOF
+chmod +x "$T/bin/curl"
+
+# run URL WAIT CODES...: run url_wait with the fake curl. WAIT "unset" leaves
+# KIOSK_URL_WAIT out. Sets CALLS, ERR and SECS.
+run() {
+	_url=$1 _wait=$2; shift 2
+	printf '%s\n' "$@" > "$T/codes"; : > "$T/calls"
+	_t0=$(date +%s)
+	if [ "$_wait" = unset ]; then
+		env -i PATH="$T/bin:$PATH" FAKE="$T" KIOSK_URL="$_url" sh -euc ". $T/fn.sh; url_wait" 2> "$T/err"
+	else
+		env -i PATH="$T/bin:$PATH" FAKE="$T" KIOSK_URL="$_url" KIOSK_URL_WAIT="$_wait" sh -euc ". $T/fn.sh; url_wait" 2> "$T/err"
+	fi
+	SECS=$(($(date +%s) - _t0))
+	CALLS=$(wc -l < "$T/calls")
+	ERR=$(cat "$T/err")
+}
+U=https://ha.example.org/dashboard-x
+
+run "$U" 0 000
+[ "$CALLS" = 0 ] && [ -z "$ERR" ] || fail "KIOSK_URL_WAIT=0: $CALLS probes, log '$ERR'"
+ok "KIOSK_URL_WAIT=0: no probe, no log"
+
+for u in http://127.0.0.1:8080/setup file:///usr/share/x.html "" chrome://gpu; do
+	run "$u" 5 000
+	[ "$CALLS" = 0 ] || fail "URL '$u': $CALLS probes"
+done
+ok "the local setup page and URLs that are not http or https: no probe"
+
+run "$U" unset 200
+[ "$CALLS" = 1 ] && [ -z "$ERR" ] || fail "an answer at once: $CALLS probes, log '$ERR'"
+grep -q -- "-k -s -o /dev/null -w %{http_code} --connect-timeout 2 -m 2 $U" "$T/calls" || fail "probe arguments: $(cat "$T/calls")"
+ok "the server answers at once: one probe of the URL itself, no log, no wait"
+
+for c in 101 204 301 302 401 403 404 418 499; do
+	run "$U" 5 "$c"
+	[ "$CALLS" = 1 ] || fail "HTTP $c: $CALLS probes"
+done
+ok "any answer 1xx to 4xx ends the wait at once"
+
+run "$U" 20 000 000 502 302
+[ "$CALLS" = 4 ] || fail "no answer, no answer, 502, 302: $CALLS probes, want 4"
+echo "$ERR" | grep -q "^kiosk-session: waiting up to 20 s for ha.example.org (answer: 000) (uptime " || fail "no waiting line: '$ERR'"
+echo "$ERR" | grep -q "^kiosk-session: ha.example.org answered (HTTP 302) after [0-9]* s (uptime " || fail "no answered line: '$ERR'"
+[ "$(echo "$ERR" | wc -l)" = 2 ] || fail "want 2 log lines: '$ERR'"
+[ "$SECS" -le 6 ] || fail "4 probes took $SECS s"
+ok "no answer and a 5xx answer: a probe each second until an answer below 500, two log lines"
+
+run "$U" 2 000
+[ "$CALLS" -ge 2 ] && [ "$CALLS" -le 5 ] || fail "a server that never answers, bound 2 s: $CALLS probes"
+[ "$SECS" -le 5 ] || fail "bound 2 s: the wait took $SECS s"
+echo "$ERR" | grep -q "ha.example.org did not answer in 2 s (last: 000), loading the page anyway" || fail "no give-up line: '$ERR'"
+ok "a server that never answers: the wait ends at the bound (2 s, took $SECS s, $CALLS probes)"
+
+run "$U" 2 503
+echo "$ERR" | grep -q "did not answer in 2 s (last: 503)" || fail "5xx for good: '$ERR'"
+ok "a 5xx answer for good: the wait ends at the bound too"
+
+run https://user@ha.example.org:8123/lovelace 2 000
+echo "$ERR" | grep -q "for ha.example.org:8123 " || fail "host in the log: '$ERR'"
+ok "the log names host:port, without the user part"
+
+for w in abc -3 "1 2"; do
+	run "$U" "$w" 000 200
+	[ "$CALLS" = 2 ] || fail "KIOSK_URL_WAIT='$w': $CALLS probes"
+	echo "$ERR" | grep -q "waiting up to 30 s" || fail "KIOSK_URL_WAIT='$w' is not the default 30: '$ERR'"
+done
+run "$U" unset 000 200
+echo "$ERR" | grep -q "waiting up to 30 s" || fail "unset KIOSK_URL_WAIT is not 30: '$ERR'"
+ok "an unset or wrong KIOSK_URL_WAIT gives the default 30"
+
+# No curl: no wait (a board without curl still starts the browser).
+mkdir -p "$T/nocurl"
+# run-all.sh puts an sh first on PATH that runs "busybox sh", so busybox goes
+# in too.
+for b in sh busybox awk cut sleep cat; do
+	p=$(command -v $b) && ln -s "$p" "$T/nocurl/$b" || :
+done
+: > "$T/calls"
+env -i PATH="$T/nocurl" KIOSK_URL="$U" KIOSK_URL_WAIT=5 "$T/nocurl/sh" -euc ". $T/fn.sh; url_wait" 2> "$T/err" || fail "no curl: exit $?"
+[ ! -s "$T/err" ] || fail "no curl: log '$(cat "$T/err")'"
+ok "no curl on the board: no wait"
+
+# The real curl (only if the host has it): a local server answers, a closed
+# port does not.
+if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+	mkdir -p "$T/www"; echo hi > "$T/www/index.html"
+	port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+	python3 -m http.server -b 127.0.0.1 -d "$T/www" "$port" >/dev/null 2>&1 & SRV=$!
+	for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.1; done
+	env -i PATH="$PATH" KIOSK_URL="http://127.0.0.1:$port/index.html" KIOSK_URL_WAIT=5 sh -euc ". $T/fn.sh; url_wait" 2> "$T/err"
+	[ ! -s "$T/err" ] || fail "real curl, a server that answers: log '$(cat "$T/err")'"
+	env -i PATH="$PATH" KIOSK_URL="http://127.0.0.1:$port/missing" KIOSK_URL_WAIT=5 sh -euc ". $T/fn.sh; url_wait" 2> "$T/err"
+	[ ! -s "$T/err" ] || fail "real curl, 404: log '$(cat "$T/err")'"
+	kill $SRV; wait $SRV 2>/dev/null || true; SRV=
+	_t0=$(date +%s)
+	env -i PATH="$PATH" KIOSK_URL="http://127.0.0.1:$port/" KIOSK_URL_WAIT=2 sh -euc ". $T/fn.sh; url_wait" 2> "$T/err"
+	s=$(($(date +%s) - _t0))
+	grep -q "did not answer in 2 s (last: 000)" "$T/err" || fail "real curl, closed port: '$(cat "$T/err")'"
+	[ "$s" -le 5 ] || fail "real curl, closed port: took $s s"
+	ok "the real curl: 200 and 404 end the wait at once, a closed port gives 000 and the bound ($s s)"
+else
+	echo "SKIP: the real-curl part (no curl or python3 on this host)"
+fi
+
+# The call site: once, in the browser section, after the sway session has
+# started sway and before cage or Chromium start.
+[ "$(grep -c '^url_wait$' "$SESSION")" = 1 ] || fail "want one call of url_wait in kiosk-session"
+call=$(grep -n '^url_wait$' "$SESSION" | cut -d: -f1)
+sway=$(grep -n 'exec sway -c' "$SESSION" | cut -d: -f1)
+browser=$(grep -n '^# --- browser ---' "$SESSION" | cut -d: -f1)
+cage=$(grep -n 'exec cage -d' "$SESSION" | cut -d: -f1)
+chrom=$(grep -n '^chromium-browser "\$@" --app=' "$SESSION" | cut -d: -f1)
+[ "$sway" -lt "$call" ] && [ "$browser" -lt "$call" ] && [ "$call" -lt "$cage" ] && [ "$call" -lt "$chrom" ] ||
+	fail "url_wait call at line $call: want after 'exec sway' ($sway) and the browser marker ($browser), before cage ($cage) and chromium ($chrom)"
+ok "kiosk-session calls url_wait once, just before the browser starts (cage and sway paths)"
+grep -q '^KIOSK_URL_WAIT=30$' "$DEFAULTS" || fail "kiosk.conf defaults: no KIOSK_URL_WAIT=30"
+ok "kiosk.conf defaults: KIOSK_URL_WAIT=30"
+echo "PASS test-kiosk-url-wait"
