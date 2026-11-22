@@ -37,7 +37,7 @@ x is `log10(1 + lux)`. The start curve is a list of points (lux, level). Between
     - The daemon has run for at least 20 seconds.
 3. A new offset during the hold restarts the hold. A fixed level from Home Assistant (`brightness`) never teaches the curve.
 4. The user point is the level on the glass (`level` in `brightness.state`) at the held light.
-5. The new point replaces the points within 12 percent of the x range (`MERGE_DIST`). It also removes every older point that disagrees with it: an older point where the start curve is lower but the user level is higher, where the start curve is higher but the user level is lower, or where the start curve has the same level (a flat part of the start curve has one level).
+5. The new point replaces the points within 12 percent of the x range (`MERGE_DIST`). It also removes every older point that disagrees with it: an older point where the start curve is lower but the user level is higher, where the start curve is higher but the user level is lower, or where the start curve has the same level, within 1 percent (`SAME_LEVEL`: a flat part of the start curve has one level).
 6. The daemon takes the new level at once and removes the offset file. The slider shows the same level with an offset of 0.
 
 A change of the light alone never makes a point and never removes one.
@@ -121,6 +121,7 @@ The darken band is wider than the brighten band, so the level does not hunt arou
 | `SPREAD` | 3 | The change of a point fades out within `SPREAD` times `MERGE_DIST` of the x range |
 | `MIN_SLOPE` | 0.5 | Where the fade flattens the curve, it keeps this share of the slope of the start curve (log level) |
 | `MIN_FADE` | 0.1 | The shortest fade, in ln level |
+| `SAME_LEVEL` | 0.01 | Start levels closer than this in ln level (1 percent) count as one level |
 | `MAX_POINTS` | 12 | User points kept. The oldest goes first |
 | `STEADY_BAND` | 0.15 | Range of the light in x allowed during the hold |
 | `GRACE_S` | 20 s | No learning in the first seconds after the daemon starts |
@@ -129,7 +130,12 @@ The darken band is wider than the brighten band, so the level does not hunt arou
 
 The user points are in `/data/tsx/brightness-learn.json`: the lux, the level as a share of the top level, and the time. The file has at most 12 rows. It stays after a reboot and after a reinstall that keeps `/data`. The program rebuilds the curve from the start curve and the user points, in the order of their time, with the rules of a new point (an older point that a newer one disagrees with goes). The format (version 1) did not change in 2026-11: old files load.
 
-On the UC-P10 the top level of the old log curve was `BRIGHTNESS_DAY` (240). With the stock curve it is 255. A point that was learned before is a share of the top level, so it comes back about 6 percent brighter (unit 2: 73 becomes 78).
+The file also has a `basis`: `top`, the top level that `frac` is a share of, and `scale`, the lux scale of the daemon when it saved (`Curve.scale`; the UC-P10 sets its `ALS_SCALE`). Older readers ignore the key. When the scale of the file and the scale of the daemon differ (the user changed `ALS_SCALE`), the program converts the lux of each point, so the point stays at the same light, and saves the file again.
+
+A daemon can give a `legacy` basis for files that have no scale in their basis (written before the basis existed). Then the level of each point is kept (`frac` x the top of that basis) and the lux is converted from the legacy scale. The program saves the file at once with the new basis, so the conversion runs once. The UC-P10 `uc-pxx-als` gives top = the top of its old log curve (`BRIGHTNESS_DAY`, 240) and scale = the `ALS_SCALE` of `panel.conf` when it is set, else 1 (the board value before 2026-11-21). So:
+
+- unit 2 (`ALS_SCALE=4` set by hand before it learned): the points stay at their lux and keep their levels (73 and 16);
+- a unit that learned at the old default scale 1: each point moves to 4 x its lux (the same light in the new "stock lux") and keeps its level.
 
 ## Where it runs
 

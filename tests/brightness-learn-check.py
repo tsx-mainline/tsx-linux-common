@@ -107,6 +107,67 @@ check("an unknown version is ignored", f.load_json('{"version": 9, "points": []}
 check("a bad row is skipped", f.load_json('{"version": 1, "points": [{"lux": "x", "frac": 1}]}') == 0)
 check("a point with a level of 0 is skipped", f.load_json('{"version": 1, "points": [{"lux": 5, "frac": 0, "t": 1}]}') == 0 and not f.user)
 
+print("== the basis of the file (top level, lux scale) and the conversion of old files")
+c = tb.Curve(tb.parse_curve("0:10 4:48 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255"), 16, 255, spline=True)
+c.scale = 4.0
+c.add_user_point(tb.lux_to_x(42), 100, 5)
+data = json.loads(c.to_json())
+check("to_json writes the basis: top 255, scale 4", data.get("basis") == {"top": 255.0, "scale": 4.0}, data.get("basis"))
+check("without a scale the basis has only the top", "scale" not in json.loads(wide().to_json())["basis"])
+OLD_UC = '{"version": 1, "points": [{"lux": 10.5, "frac": %.5f, "t": 7}]}' % (100 / 240.0)
+dl = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+dl.scale = 4.0
+check("an old file (no basis) with legacy top 240, scale 1: loads", dl.load_json(OLD_UC, {"top": 240, "scale": 1.0}) == 1)
+check("... the level is kept (100 of 240 is 100, not 106)", abs(dl.user[0][1] - 100) < 1e-3, dl.user[0])
+check("... the lux goes from scale 1 to 4 (10.5 -> 42)", abs(tb.x_to_lux(dl.user[0][0]) - 42) < 1e-6, tb.x_to_lux(dl.user[0][0]))
+check("... it says converted", dl.converted)
+e = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+e.scale = 4.0
+check("the converted file loads again with no change and no conversion",
+      e.load_json(dl.to_json(), {"top": 240, "scale": 1.0}) == 1 and not e.converted
+      and abs(e.user[0][1] - 100) < 1e-3 and abs(tb.x_to_lux(e.user[0][0]) - 42) < 1e-6)
+f = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+f.scale = 2.0
+f.load_json(dl.to_json())
+check("a file with scale 4 on a daemon with scale 2: the lux is halved (42 -> 21), the share stays",
+      abs(tb.x_to_lux(f.user[0][0]) - 21) < 1e-6 and abs(f.user[0][1] - 100) < 1e-3 and f.converted)
+g = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+g.scale = 4.0
+check("an old file with no legacy given: as before (a share of this top, no lux change)",
+      g.load_json(OLD_UC) == 1 and abs(g.user[0][1] - 255 * 100 / 240.0) < 1e-3 and abs(tb.x_to_lux(g.user[0][0]) - 10.5) < 1e-6 and not g.converted)
+h = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+h.scale = 4.0
+TOP_ONLY = '{"version": 1, "basis": {"top": 240}, "points": [{"lux": 10.5, "frac": %.5f, "t": 7}]}' % (100 / 240.0)
+check("a file with a top but no scale and a legacy: the top of the file, the scale of the legacy",
+      h.load_json(TOP_ONLY, {"top": 999, "scale": 1.0}) == 1 and abs(h.user[0][1] - 100) < 1e-3 and abs(tb.x_to_lux(h.user[0][0]) - 42) < 1e-6)
+UNIT2 = ('{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896},'
+         ' {"lux": 10.0, "frac": 0.06667, "t": 1795321494}]}')
+u2 = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+u2.scale = 4.0
+check("unit 2's file (learned at scale 4, top 240): the levels 73 and 16 stay, the lux stays",
+      u2.load_json(UNIT2, {"top": 240, "scale": 4.0}) == 2 and abs(u2.level_for_lux(758) - 73.0) < 0.01
+      and abs(u2.level_for_lux(10) - 16.0) < 0.01 and u2.converted, [u2.level_for_lux(l) for l in (10, 758)])
+check("a bad basis is ignored", tb.Curve(NARROW_BASE, 1, 15).load_json('{"version": 1, "basis": "x", "points": [{"lux": 5, "frac": 0.5}]}') == 1)
+tmpb = tempfile.mkdtemp()
+lp = os.path.join(tmpb, "learn.json")
+open(lp, "w").write(OLD_UC)
+k = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+k.scale = 4.0
+Lk = tb.Learner(k, lp, tmpb, grace_s=0)
+check("Learner.load(legacy) converts and saves once", Lk.load({"top": 240, "scale": 1.0}) == 1 and json.loads(open(lp).read()).get("basis") == {"top": 255.0, "scale": 4.0})
+before = open(lp).read()
+k2 = tb.Curve([(tb.x_to_lux(x), v) for x, v in c.base], 16, 255, spline=True)
+k2.scale = 4.0
+tb.Learner(k2, lp, tmpb, grace_s=0).load({"top": 240, "scale": 1.0})
+check("... the next load changes nothing", open(lp).read() == before and abs(tb.x_to_lux(k2.user[0][0]) - 42) < 1e-6)
+
+print("== near-flat parts: one level (SAME_LEVEL)")
+c = tb.Curve(tb.parse_curve("0:10 4:48 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255"), 16, 255, spline=True)
+c.add_user_point(tb.lux_to_x(3.9), 30, 1)
+c.add_user_point(tb.lux_to_x(12.05), 60, 2)
+check("two points whose start levels are within 1 percent (3.9 and 12.05 lux, both about 48): the newest only",
+      len(c.user) == 1 and abs(c.level_for_lux(12.05) - 60) < 1e-6, [(tb.x_to_lux(u[0]), u[1]) for u in c.user])
+
 print("== reset")
 d.reset()
 g = wide()

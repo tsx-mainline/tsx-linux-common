@@ -29,7 +29,8 @@ Rules of the learned curve:
   share of the x range of the start curve), and every older point that
   disagrees with it: an older point at a lower start level with a higher
   level, at a higher start level with a lower level, or at the same start
-  level (a flat part of the start curve has one level).
+  level (within SAME_LEVEL, 1 percent: a flat part of the start curve has
+  one level).
 - The fade ends SPREAD * MERGE_DIST of the x range away from the point. On
   the side where the fade would make the curve flatter (below a point that
   is darker than the start curve, above a point that is brighter), the fade
@@ -41,7 +42,9 @@ Rules of the learned curve:
 - At most MAX_POINTS user points stay. The oldest one goes first.
 - The user points are in a file (a share of the maximum level and the lux),
   so they survive a reboot. The curve is rebuilt from the start curve and
-  the points in their time order, with the rules above.
+  the points in their time order, with the rules above. The file also has
+  its "basis" (the top level and the lux scale when it was saved), so a
+  daemon can convert the points when the scale changes (Curve.load_json).
 
 The Learner class watches the files of tsx-idled in /run/tsx. It turns a
 slider offset that stays unchanged for HOLD_S seconds into a user point. Only
@@ -66,6 +69,7 @@ MERGE_DIST = 0.12     # share of the x range: a new point replaces points this c
 SPREAD = 3.0          # the change of a point fades out within SPREAD * MERGE_DIST of the x range
 MIN_SLOPE = 0.5       # where the fade flattens the curve, it keeps this share of its slope (log level)
 MIN_FADE = 0.1        # the shortest fade, in ln(level): no step in the level at the end of a flat part
+SAME_LEVEL = 0.01     # start levels closer than this in ln(level) (1 percent) count as the same level
 MAX_POINTS = 12       # user points kept
 HOLD_S = 8.0          # seconds that a slider offset must stay unchanged
 GRACE_S = 20.0        # no learning in the first seconds after the daemon starts
@@ -248,6 +252,7 @@ class Curve:
     gives the level for an x. The caller rounds it."""
 
     SAMPLES = 4           # extra points of control_points() in a part that the user points change
+    scale = None          # the lux scale of the daemon (ALS_SCALE), for the "basis" of the file; None: unknown
 
     def __init__(self, base, lmin, lmax, max_points=MAX_POINTS, spline=False):
         """base: (lux, level) pairs. lmin, lmax: level limits. spline: the
@@ -332,7 +337,7 @@ class Curve:
         kept = []
         for row in user:
             uo, vo = self._log_base(row[0]), math.log(max(row[1], 1e-9))
-            if abs(row[0] - x) < dist or abs(uo - u) < 1e-9 or (uo < u and vo > v) or (uo > u and vo < v):
+            if abs(row[0] - x) < dist or abs(uo - u) < SAME_LEVEL or (uo < u and vo > v) or (uo > u and vo < v):
                 continue
             kept.append(row)
         kept.append([x, level, when])
@@ -382,25 +387,64 @@ class Curve:
     # -- save and load
     def to_json(self):
         span = self.lmax if self.lmax > 0 else 1.0
-        return json.dumps({"version": SAVE_VERSION, "points": [
+        basis = {"top": round(span, 3)}
+        if self.scale:
+            basis["scale"] = round(float(self.scale), 5)
+        return json.dumps({"version": SAVE_VERSION, "basis": basis, "points": [
             {"lux": round(x_to_lux(x), 3), "frac": round(lvl / span, 5), "t": int(t)}
             for x, lvl, t in self.user]}, indent=1) + "\n"
 
-    def load_json(self, text):
+    @staticmethod
+    def _positive(val):
+        try:
+            val = float(val)
+        except (TypeError, ValueError):
+            return None
+        return val if 0 < val <= 1e6 and math.isfinite(val) else None
+
+    def load_json(self, text, legacy=None):
         """Read the points of to_json(). A file that does not parse, or an
         unknown version, leaves the curve as it is. The points are added in
         their time order with the rules of add_user_point. Returns the count
-        that stays."""
+        that stays.
+
+        "basis" of the file (optional; readers before it ignore it): "top",
+        the top level that "frac" is a share of, and "scale", the lux scale
+        of the daemon when it saved. "frac" stays a share of the top level of
+        this curve. When the file and this curve (Curve.scale) both name a
+        scale and they differ, the lux of each point is converted, so a
+        point stays at the same light.
+
+        legacy: {"top": T, "scale": S} of a daemon whose files have no scale
+        in their basis (written before the basis existed). Then "frac" is a
+        share of T (the top of the file, when it names one), so the level is
+        kept, and the lux is converted from S to Curve.scale. Sets
+        self.converted when a point changed, so the caller saves the file
+        once with the new basis."""
+        self.converted = False
         try:
             data = json.loads(text)
             if data.get("version") != SAVE_VERSION:
                 return 0
+            basis = data.get("basis") if isinstance(data.get("basis"), dict) else {}
+            ftop, fscale = self._positive(basis.get("top")), self._positive(basis.get("scale"))
+            absolute = legacy is not None and fscale is None
+            if absolute:
+                ftop = ftop or self._positive(legacy.get("top"))
+                fscale = self._positive(legacy.get("scale"))
+            factor = 1.0
+            cur = self._positive(self.scale)
+            if cur and fscale and abs(cur / fscale - 1.0) > 1e-9:
+                factor = cur / fscale
             rows = []
             for row in data["points"]:
                 lux, frac, when = float(row["lux"]), float(row["frac"]), float(row.get("t", 0))
                 if not (0 <= lux <= 1e6 and 0 < frac <= 1.0):
                     continue
-                rows.append([lux_to_x(lux), self._clamp(frac * self.lmax), when])
+                level = frac * (ftop if absolute and ftop else self.lmax)
+                rows.append([lux_to_x(min(1e6, lux * factor)), self._clamp(level), when])
+            if rows and (factor != 1.0 or (absolute and ftop and abs(ftop - self.lmax) > 1e-9)):
+                self.converted = True
         except (ValueError, KeyError, TypeError, AttributeError):
             return 0
         rows.sort(key=lambda r: r[2])
@@ -484,11 +528,18 @@ class Learner:
                 return val
         return None
 
-    def load(self):
+    def load(self, legacy=None):
+        """Load the points. legacy: see Curve.load_json. A file that was
+        converted is saved again at once, with the basis of this curve, so
+        the conversion runs only once."""
         text = read_text(self.path)
-        n = self.curve.load_json(text) if text else 0
+        n = self.curve.load_json(text, legacy) if text else 0
         if n:
             print("tsx-brightness: %d learned point(s) from %s" % (n, self.path), file=sys.stderr, flush=True)
+        if n and getattr(self.curve, "converted", False):
+            self.save()
+            print("tsx-brightness: the points are converted to the top level %g and the lux scale %s, saved" % (
+                self.curve.lmax, self.curve.scale), file=sys.stderr, flush=True)
         return n
 
     def save(self):

@@ -34,6 +34,20 @@ if git -C "$HERE" cat-file -e 5ae8ce0:base/usr/local/lib/tsx/tsx_brightness.py 2
 	echo "  before: $out"
 	[ $rc = 1 ] && [ "$(echo "$out" | tr ' ' '\n' | sed -n 's/^8://p')" = 73 ] \
 		&& ok "the module before the change gives the flat curve of unit 2 (8 lux = 73)" || bad "the old module: $out (rc $rc)"
+	# a file with the new "basis" key: the module before the change reads its points
+	python3 - "$MOD" $T/oldmod/tsx_brightness.py <<'PY' && ok "the module before the change reads a file with a basis" || bad "the old module cannot read a file with a basis"
+import importlib.util, sys
+def mod(path, name):
+    spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+new, old = mod(sys.argv[1], "tbn"), mod(sys.argv[2], "tbo")
+c = new.Curve(new.log_ramp(40, 240, 500), 16, 255); c.scale = 4.0
+c.add_user_point(new.lux_to_x(30), 90, 1); c.add_user_point(new.lux_to_x(600), 150, 2)
+text = c.to_json()
+assert '"basis"' in text
+o = old.Curve(old.log_ramp(40, 240, 500), 16, 255)
+assert o.load_json(text) == 2, "count"
+assert abs(o.level_for_lux(30) - 90) < 0.01 and abs(o.level_for_lux(600) - 150) < 0.01, (o.level_for_lux(30), o.level_for_lux(600))
+PY
 else
 	echo "  SKIPPED: no git history (5ae8ce0) for the old module"
 fi
