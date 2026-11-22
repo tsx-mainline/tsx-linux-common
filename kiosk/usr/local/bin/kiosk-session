@@ -107,7 +107,8 @@ url_parts() {
 # Sway path: sway started this browser role in its own session, so a kiosk
 # restart or stop during the wait ends sway, not this process. When sway has
 # gone (swaymsg cannot reach it), the browser role ends without a browser, so
-# it cannot start a second browser on the next session.
+# it cannot start a second browser on the next session. The check runs after
+# each failed probe and after the probe that ends a wait.
 url_wait() {
 	case "$KIOSK_URL" in http://127.0.0.1:*/setup) return 0;; http://*|https://*) ;; *) return 0;; esac
 	_max=${KIOSK_URL_WAIT:-30}
@@ -120,6 +121,11 @@ url_wait() {
 	while :; do
 		_code=$(curl -q -g -k -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 2 "$_probe" 2>/dev/null) || :
 		_n=$((_n + 1))
+		# After a wait, sway can have gone in the last sleep or probe.
+		if [ $_n -gt 1 ] && [ -n "${SWAYSOCK:-}" ] && ! swaymsg -t get_version >/dev/null 2>&1; then
+			_say "the compositor has gone, no browser start"
+			exit 0
+		fi
 		_el=$(($(awk '{print int($1)}' /proc/uptime) - _t0))
 		case "$_code" in
 		[1-4][0-9][0-9])

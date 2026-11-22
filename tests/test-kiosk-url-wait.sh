@@ -42,7 +42,9 @@ EOF
 cat > "$T/bin/swaymsg" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE/swaycalls"
-[ "$(cat "$FAKE/sway" 2>/dev/null)" = alive ]
+st=$(cat "$FAKE/sway" 2>/dev/null)
+[ "$st" = alive-once ] && { echo gone > "$FAKE/sway"; exit 0; }
+[ "$st" = alive ]
 EOF
 chmod +x "$T/bin/curl" "$T/bin/swaymsg"
 
@@ -148,8 +150,18 @@ ok "sway gone during the wait (SWAYSOCK set, swaymsg fails): no browser start, o
 echo alive > "$T/sway"
 RUN_SWAYSOCK=$T/sway.sock run "$U" 20 000 000 200
 [ "$CALLS" = 3 ] && [ "$OUT" = STARTED ] || fail "sway alive: $CALLS probes, out '$OUT'"
-[ "$(wc -l < "$T/swaycalls")" = 2 ] || fail "sway alive: want a swaymsg check after each failed probe"
+[ "$(wc -l < "$T/swaycalls")" = 4 ] || fail "sway alive: want a swaymsg check after each failed probe and after each later probe, got $(wc -l < "$T/swaycalls")"
 ok "sway alive (swaymsg answers): the wait goes on, the browser starts after the answer"
+echo alive-once > "$T/sway"
+RUN_SWAYSOCK=$T/sway.sock run "$U" 20 000 200
+[ "$CALLS" = 2 ] || fail "sway gone in the last sleep: $CALLS probes, want 2"
+[ -z "$OUT" ] || fail "sway gone in the last sleep, the probe answers: the browser would start ('$OUT')"
+echo "$ERR" | grep -q "the compositor has gone, no browser start" || fail "sway gone in the last sleep: log '$ERR'"
+ok "sway gone during the last sleep, the next probe answers: no browser start"
+echo alive > "$T/sway"
+RUN_SWAYSOCK=$T/sway.sock run "$U" 20 200
+[ "$CALLS" = 1 ] && [ "$OUT" = STARTED ] && [ ! -s "$T/swaycalls" ] || fail "an answer at once on sway: $CALLS probes, swaymsg '$(cat "$T/swaycalls")'"
+ok "an answer at once on sway: no swaymsg check, the browser starts"
 echo gone > "$T/sway"
 run "$U" 20 000 000 200
 [ "$CALLS" = 3 ] && [ "$OUT" = STARTED ] && [ ! -s "$T/swaycalls" ] || fail "no SWAYSOCK (cage): $CALLS probes, swaymsg '$(cat "$T/swaycalls")'"
