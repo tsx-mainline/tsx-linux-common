@@ -5,6 +5,7 @@ correction, the file, the reset and the Learner (docs/adaptive-brightness.md).
 Usage: brightness-learn-check.py PATH-TO-tsx_brightness.py"""
 import importlib.util
 import json
+import math
 import os
 import sys
 import tempfile
@@ -76,7 +77,8 @@ c = wide()
 c.add_user_point(tb.lux_to_x(100), 1500, 1)
 c.add_user_point(tb.lux_to_x(110), 1000, 2)
 check("one point stays for two close points", len(c.user) == 1 and round(c.level_for_lux(110)) == 1000)
-check("the newest point wins", round(c.level_for_lux(100)) in range(995, 1010))
+# 100 lux is just below the new point: the curve keeps the slope of the start curve there
+check("the newest point wins", round(c.level_for_lux(100)) in range(985, 1010), c.level_for_lux(100))
 c = wide()
 for i in range(30):
     c.add_user_point(tb.lux_to_x(3.0 * (1.9 ** i)), 700 + 20 * i, i)
@@ -124,6 +126,120 @@ check("the sweep down is the sweep up reversed (no hysteresis loop in the curve)
 text = tb.curve_text(c)
 check("curve_text is whole numbers", all(p.split(":")[0].isdigit() and p.split(":")[1].isdigit() for p in text.split()), text)
 check("curve_text is ascending in lux", [int(p.split(":")[0]) for p in text.split()] == sorted(int(p.split(":")[0]) for p in text.split()))
+
+
+STOCK = "0:10 4:48 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255"
+
+print("== the start curve from ALS_CURVE text and the Android 9 spline")
+check("parse_curve: pairs ascending, bad pairs skipped",
+      tb.parse_curve("4:48 x:1 0:10 -1:5 12:48 7 8:nan") == [(0.0, 10.0), (4.0, 48.0), (12.0, 48.0)], tb.parse_curve("4:48 x:1 0:10 -1:5 12:48 7"))
+check("parse_curve: nothing for an empty text", tb.parse_curve("") == [] and tb.parse_curve(None) == [])
+sp = tb.AndroidSpline(*zip(*tb.parse_curve(STOCK)))
+knots = tb.parse_curve(STOCK)
+check("the spline goes through every stock point", all(abs(sp(l) - v) < 1e-9 for l, v in knots))
+# By hand: on 0..4 lux the tangents are 9.5 (the secant) and 0 (the flat 4..12 that follows);
+# at t = 0.5, h = 4: (10*2 + 4*9.5*0.5)/4 + (48*2)/4 = 33.75
+check("the spline between 0 and 4 lux is the Hermite cubic of Android (2 lux = 33.75)", abs(sp(2) - 33.75) < 1e-9, sp(2))
+check("the spline is flat on a flat part (4..12 lux = 48)", all(abs(sp(l) - 48) < 1e-9 for l in (4, 5, 8, 11.9, 12)))
+check("the spline is flat after the last point", sp(350) == 255 and sp(5000) == 255)
+vals = [sp(i * 0.05) for i in range(0, 8000)]
+check("the stock spline never goes down", all(b >= a - 1e-9 for a, b in zip(vals, vals[1:])))
+check("the stock spline stays inside its levels", min(vals) >= 10 - 1e-9 and max(vals) <= 255 + 1e-9)
+lin = tb.AndroidSpline([0, 10, 20], [5, 9, 3])
+check("levels that go down: linear in lux, as Android", abs(lin(5) - 7) < 1e-9 and abs(lin(15) - 6) < 1e-9)
+c = tb.Curve(knots, 16, 255, spline=True)
+check("Curve with spline: the stock points (above the floor)", all(abs(c.level_for_lux(l) - max(16, v)) < 1e-9 for l, v in knots))
+check("Curve with spline: 0 lux is the floor 16 (the stock 10 is below it)", c.level_for_lux(0) == 16)
+check("Curve with spline: monotone", monotone(c))
+c2 = tb.Curve(knots, 16, 255)
+check("Curve without spline: a line in x between the same points", abs(c2.level_for_lux(2) - (10 + 38 * tb.lux_to_x(2) / tb.lux_to_x(4))) < 1e-9)
+
+print("== the unit-2 case: one bright-room point does not flatten the dim end")
+UNIT2_ONE = '{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896}]}'
+UNIT2_TWO = ('{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896},'
+             ' {"lux": 10.0, "frac": 0.06667, "t": 1795321494}]}')
+c = tb.Curve(knots, 16, 255, spline=True)
+check("the version-1 file of unit 2 loads (1 point)", c.load_json(UNIT2_ONE) == 1)
+at = {l: c.level_for_lux(l) for l in (0, 2, 8, 30, 120, 350, 758)}
+print("    stock + the point:", " ".join("%g:%d" % (l, round(v)) for l, v in sorted(at.items())))
+check("the point holds: 758 lux = 0.30417 x 255", abs(at[758] - 0.30417 * 255) < 1e-6)
+check("8 lux stays well below the point (not flattened to ~30 percent)", at[8] < 0.6 * at[758], at[8])
+check("8 lux is dimmer than the stock 48", at[8] < 48, at[8])
+check("the shape stays: 2 < 8 < 30 < 120 < 350 lux", at[2] < at[8] < at[30] < at[120] < at[350], at)
+check("monotone", monotone(c))
+old = tb.Curve(tb.log_ramp(40, 240, 500), 16, 240)
+old.load_json(UNIT2_ONE)
+check("the old UC-P10 start curve with the point: 8 lux well below 758 lux", old.level_for_lux(8) < 0.75 * old.level_for_lux(758), old.level_for_lux(8))
+c = tb.Curve(knots, 16, 255, spline=True)
+check("unit 2 now (2 points): both load", c.load_json(UNIT2_TWO) == 2)
+check("2 points: both hold", abs(c.level_for_lux(758) - 0.30417 * 255) < 1e-6 and abs(c.level_for_lux(10) - 0.06667 * 255) < 1e-6)
+check("2 points: the room level is between them", 0.06667 * 255 < c.level_for_lux(120) < 0.30417 * 255)
+check("2 points: monotone", monotone(c))
+
+print("== learning on the stock curve: shift, not flatten")
+def stock():
+    return tb.Curve(knots, 16, 255, spline=True)
+c = stock()
+c.add_user_point(tb.lux_to_x(8), 24, 1)
+check("a dark-room point (8 lux, 48 -> 24) holds", abs(c.level_for_lux(8) - 24) < 1e-9)
+check("it does not change the bright end (120 lux and up within 3 percent)",
+      all(abs(c.level_for_lux(l) - stock().level_for_lux(l)) <= 0.03 * stock().level_for_lux(l) for l in (120, 350, 2000)))
+check("it does not lift the dark end above the point", c.level_for_lux(0) <= 24 and c.level_for_lux(2) <= 24)
+c = stock()
+c.add_user_point(tb.lux_to_x(2), 60, 1)
+check("a brighter dark-room point (2 lux -> 60) does not lift the bright room (30 lux within 3 percent)",
+      abs(c.level_for_lux(30) - stock().level_for_lux(30)) <= 0.03 * stock().level_for_lux(30), c.level_for_lux(30))
+check("... and the curve is still monotone", monotone(c))
+# The fade below a darker point keeps at least MIN_SLOPE of the slope of the start curve, in log level.
+c = stock()
+c.add_user_point(tb.lux_to_x(758), 0.30417 * 255, 1)
+s0 = stock()
+worst = 9.0
+for i in range(40):
+    la, lb = 4 + i * 8.0, 4 + (i + 1) * 8.0
+    a, b = c.level_for_lux(la), c.level_for_lux(lb)
+    ba, bb = s0.level_for_lux(la), s0.level_for_lux(lb)
+    if bb > ba * 1.01 and a > 16 and b > 16:
+        worst = min(worst, math.log(b / a) / math.log(bb / ba))
+check("below a darker point the curve keeps at least MIN_SLOPE of the start slope (worst %.3f)" % worst,
+      worst >= tb.MIN_SLOPE - 1e-6)
+c = stock()
+c.add_user_point(tb.lux_to_x(30), 90, 1)
+c.add_user_point(tb.lux_to_x(1000), 160, 2)
+c.add_user_point(tb.lux_to_x(3), 20, 3)
+check("three points: all hold", all(abs(c.level_for_lux(l) - v) < 1e-6 for l, v in ((30, 90), (1000, 160), (3, 20))) and len(c.user) == 3)
+check("three points: monotone", monotone(c))
+c.add_user_point(tb.lux_to_x(150), 60, 4)
+check("a new point removes the older points that disagree (30 lux at 90 above 150 lux at 60)",
+      [round(tb.x_to_lux(u[0])) for u in c.user] == [1000, 3, 150] and abs(c.level_for_lux(150) - 60) < 1e-6, c.user)
+check("... and keeps the others", abs(c.level_for_lux(1000) - 160) < 1e-6 and abs(c.level_for_lux(3) - 20) < 1e-6)
+c = stock()
+c.add_user_point(tb.lux_to_x(400), 120, 1)
+c.add_user_point(tb.lux_to_x(3000), 200, 2)
+check("two points on the flat top of the start curve: the newest wins", len(c.user) == 1 and abs(c.level_for_lux(400) - 200) < 1e-6)
+import random
+rnd = random.Random(7)
+ok_all = True
+for trial in range(200):
+    c = stock() if trial % 2 else wide()
+    for k in range(rnd.randint(1, 15)):
+        c.add_user_point(tb.lux_to_x(10 ** rnd.uniform(-1, 4)), rnd.uniform(1, 4200), k)
+    if not monotone(c) or len(c.user) > tb.MAX_POINTS:
+        ok_all = False
+        break
+    newest = c.user[-1]
+    if abs(c.level_at(newest[0]) - newest[1]) > 1e-6:
+        ok_all = False
+        break
+check("200 random sets of points: always monotone, the newest point always holds", ok_all)
+c = stock()
+c.add_user_point(tb.lux_to_x(150), 120, 1)
+pts = c.control_points()
+check("control_points: ascending lux, the user point is one of them",
+      all(b[0] > a[0] for a, b in zip(pts, pts[1:])) and any(abs(l - 150) < 1e-6 and abs(v - 120) < 1e-6 for l, v in pts))
+check("control_points: linear interpolation in x is within 2 levels of the curve",
+      all(abs(tb.Curve._eval([(tb.lux_to_x(l), v) for l, v in pts], tb.lux_to_x(q)) - c.level_for_lux(q)) <= 2.0
+          for q in [0.3 * 1.1 ** i for i in range(120)]))
 
 
 print("== light response (LightResponse)")

@@ -26,9 +26,9 @@ The curve then stays fixed.
 
 ## How the curve works
 
-The curve is a list of points (x, level). x is `log10(1 + lux)`. Between two points the level is a line in x. Before the first point and after the last point the level is flat.
+x is `log10(1 + lux)`. The start curve is a list of points (lux, level). Between two points the level is a line in x, or the spline of Android 9 (see "The start curve of a board"). Before the first point and after the last point the level is flat.
 
-1. The start curve has 5 base points. It runs from `BRIGHTNESS_NIGHT` at 0 lux to `BRIGHTNESS_DAY` at `AUTO_BRIGHTNESS_LUX`, as a line in x. A board with its own light service in shell gives the start curve as `ALS_CURVE` in `als.conf` (for example the xx60).
+1. The start curve comes from the board. A board can give it as `ALS_CURVE` (`lux:level` pairs): the xx60 in `als.conf`, the UC-P10 in `panel-board.conf`. Without `ALS_CURVE` the start curve has 5 points from `BRIGHTNESS_NIGHT` at 0 lux to `BRIGHTNESS_DAY` at `AUTO_BRIGHTNESS_LUX`, as a line in x.
 2. A manual change is an offset from the slider (`brightness-offset`). The program makes a user point when all of these are true:
     - Automatic brightness is on and the screen is lit.
     - The offset stays the same for `HOLD_S` (8 seconds).
@@ -37,12 +37,24 @@ The curve is a list of points (x, level). x is `log10(1 + lux)`. Between two poi
     - The daemon has run for at least 20 seconds.
 3. A new offset during the hold restarts the hold. A fixed level from Home Assistant (`brightness`) never teaches the curve.
 4. The user point is the level on the glass (`level` in `brightness.state`) at the held light.
-5. The new point replaces the points within 12 percent of the x range (`MERGE_DIST`).
-6. The base points near the new point move by a part of the change. The part is 1 at the point and falls to 0 at three times the distance in step 5.
-7. The curve never goes down when the light goes up. A darker point pulls the points on its left down to its level. A brighter point lifts the points on its right up to its level. The levels stay between `BACKLIGHT_MIN` and the top level.
-8. The daemon takes the new level at once and removes the offset file. The slider shows the same level with an offset of 0.
+5. The new point replaces the points within 12 percent of the x range (`MERGE_DIST`). It also removes every older point that disagrees with it: an older point where the start curve is lower but the user level is higher, where the start curve is higher but the user level is lower, or where the start curve has the same level (a flat part of the start curve has one level).
+6. The daemon takes the new level at once and removes the offset file. The slider shows the same level with an offset of 0.
 
 A change of the light alone never makes a point and never removes one.
+
+### How a user point moves the curve
+
+A user point moves the curve up or down around it and keeps the shape of the start curve. It does not cut the curve flat.
+
+1. Each user point has a ratio: r = ln(user level / start level), at its start level. The learned level is start level x e^r. This is the gamma idea of Android 9: the change is a factor, so the dim end stays dimmer than the bright end.
+2. r is a function of the start level, not of the light. Between two user points r changes as a line in ln(start level). The start curve never goes down and the points never disagree (step 5 above), so the learned curve never goes down when the light goes up.
+3. Beyond the outer points r fades to 0. The fade ends at three times the distance of step 5 (`SPREAD`), as in the light. A dark-room point does not change the bright end, and a bright-room point does not change a very dark room more than needed.
+4. On the side where the fade flattens the curve (below a point that is darker than the start curve, above a point that is brighter), the fade is longer when it must be: the curve keeps at least half of the slope of the start curve, in log level (`MIN_SLOPE`). On the other side the fade is at least `MIN_FADE` (0.1 in ln level), so the level has no step.
+5. The levels stay between `BACKLIGHT_MIN` and the top level.
+
+The old rule (until 2026-11-21) moved only the start points near the new point and then pulled every point on the darker side down to its level. On unit 2 one bright-room point (758 lux, level 73 of 240) so made the curve flat from 0 to 758 lux: a room at 8 lux stayed at 73. With the new rule and the same start curve, 8 lux gives 50. With the stock curve of the UC-P10 it gives 34 (the stock level there is 48).
+
+Android 9 keeps one user point only. It sets a gamma for the whole curve from that point (at most 3, a simpler rule near the ends), adds the point and cuts the neighbours to a lux ratio. With the unit-2 point on the stock curve, Android gives the floor 16 up to 8 lux and the level of the point from 37 lux up. This code keeps up to 12 points, and the change of each fades with the distance.
 
 ## A fixed level and the automatic brightness
 
@@ -55,6 +67,22 @@ A fixed level and the automatic brightness never apply together. The "auto" line
 5. `tsx-als auto off` keeps the fixed level that is there. After a reboot `/run/tsx/brightness` is gone. With `AUTO_BRIGHTNESS=off` the level is then the day/night level.
 
 The `tsx-als` of the xx60 already did 2 and 3 itself, and froze the level on the glass at `auto off`. The `tsx-als` of the UC-P10 and the xx70 only changes `AUTO_BRIGHTNESS`.
+
+## The start curve of a board
+
+`ALS_CURVE` holds `lux:level` pairs, separated by spaces, for example `ALS_CURVE="0:3 5:5 20:8 80:12"`. The lux is the lux of the daemon (after the scale of the board). The function `parse_curve` reads it. It skips a pair that does not parse.
+
+`ALS_CURVE_SPLINE=on` (the UC-P10 sets it) makes the level between two points follow the interpolation of the Android 9 automatic brightness: `SimpleMappingStrategy` builds `android.util.Spline.createSpline` over the lux and the levels. For levels that never go down, that is a monotone cubic Hermite spline in lux (Fritsch-Carlson): the tangent at a point is the mean of the two secants (the secant at the ends), it is 0 at both ends of a flat part, and it is cut so that `hypot(a, b) <= 3`. For levels that go down it is linear in lux. The class `AndroidSpline` does this. It computes in 64-bit floats, and Android in 32-bit floats. The difference is far below one level. Android rounds the result to a whole level, and so does the daemon.
+
+A UC-P10 with an older `tsx_brightness.py` (no `AndroidSpline`) uses a line in x between the same points, and its log says so. At the stock points the levels are the same.
+
+The UC-P10 start curve is the factory calibration of its stock Android 9 (framework-res `config_autoBrightnessLevels` and `config_autoBrightnessLcdBacklightValues`, the same in all stock versions that were checked). Android puts the first backlight value at 0 lux:
+
+| lux | 0 | 2 | 4 | 8 | 12 | 14 | 21 | 28 | 30 | 37 | 120 | 123 | 181 | 350 | 758 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| level | 16 (stock 10) | 34 | 48 | 48 | 48 | 77 | 106 | 133 | 141 | 164 | 193 | 194 | 225 | 255 | 255 |
+
+The stock 10 at 0 lux is below `BACKLIGHT_MIN` (16), so the floor holds.
 
 ## Response to the light
 
@@ -76,7 +104,8 @@ The darken band is wider than the brighten band, so the level does not hunt arou
 | `BRIGHTNESS_DAY` | board | board value | Level at `AUTO_BRIGHTNESS_LUX` in the start curve |
 | `BACKLIGHT_MIN` | board | 3 percent of `max_brightness`, at least 1 | Lowest lit level |
 | `BACKLIGHT_MAX` | board | see "Numbers from the board" | Top level |
-| `ALS_CURVE` | `als.conf` of the board | see "Numbers from the board" | Start curve of the daemon `als-daemon`, as `lux:level` pairs |
+| `ALS_CURVE` | `als.conf` of the board (xx60), `panel-board.conf` (UC-P10) | see "Numbers from the board" | Start curve, as `lux:level` pairs |
+| `ALS_CURVE_SPLINE` | `panel-board.conf` (UC-P10) | `off` | `on`: the Android 9 spline between the points of `ALS_CURVE` |
 | `AUTO_BRIGHTNESS_LUX` | board | 500 | Light where the log curve reaches the top level, when the board gives no `ALS_CURVE` |
 | `AUTO_BRIGHTEN_S` | `panel-board.conf` | 1.5 | Seconds that the light must stay brighter |
 | `AUTO_BRIGHTEN_BAND` | `panel-board.conf` | 0.06 | Change in x that counts as brighter |
@@ -89,14 +118,18 @@ The darken band is wider than the brighten band, so the level does not hunt arou
 |---|---|---|
 | `HOLD_S` | 8 s | Time that an offset must stay the same |
 | `MERGE_DIST` | 0.12 | A new point replaces the points within this share of the x range |
-| `SPREAD` | 3 | Base points within `SPREAD` times `MERGE_DIST` move by a part of the change |
+| `SPREAD` | 3 | The change of a point fades out within `SPREAD` times `MERGE_DIST` of the x range |
+| `MIN_SLOPE` | 0.5 | Where the fade flattens the curve, it keeps this share of the slope of the start curve (log level) |
+| `MIN_FADE` | 0.1 | The shortest fade, in ln level |
 | `MAX_POINTS` | 12 | User points kept. The oldest goes first |
 | `STEADY_BAND` | 0.15 | Range of the light in x allowed during the hold |
 | `GRACE_S` | 20 s | No learning in the first seconds after the daemon starts |
 
 ## Storage
 
-The user points are in `/data/tsx/brightness-learn.json`: the lux, the level as a share of the top level, and the time. The file has at most 12 rows. It stays after a reboot and after a reinstall that keeps `/data`. The program rebuilds the curve from the base points and the user points, in the order of their time.
+The user points are in `/data/tsx/brightness-learn.json`: the lux, the level as a share of the top level, and the time. The file has at most 12 rows. It stays after a reboot and after a reinstall that keeps `/data`. The program rebuilds the curve from the start curve and the user points, in the order of their time, with the rules of a new point (an older point that a newer one disagrees with goes). The format (version 1) did not change in 2026-11: old files load.
+
+On the UC-P10 the top level of the old log curve was `BRIGHTNESS_DAY` (240). With the stock curve it is 255. A point that was learned before is a share of the top level, so it comes back about 6 percent brighter (unit 2: 73 becomes 78).
 
 ## Where it runs
 
@@ -104,7 +137,8 @@ The table gives the xx60 as an example. Another board can run its own daemon wit
 
 | Family | Daemon | How the curve reaches the backlight |
 |---|---|---|
-| xx60 | `tsx-als` (shell) starts `tsx_brightness.py als-daemon` | The daemon writes the whole curve to `/run/tsx/als-curve`. `tsx-als` uses it in place of `ALS_CURVE` and takes the new level at once |
+| xx60 | `tsx-als` (shell) starts `tsx_brightness.py als-daemon` | The daemon writes the whole curve to `/run/tsx/als-curve`. `tsx-als` uses it in place of `ALS_CURVE` and takes the new level at once. The file has the start points, the user points and, where the user points change the curve, 4 more points between two of them |
+| UC-P10 | `uc-pxx-als` (Python) | It uses the classes directly and writes `/run/tsx/als-level` |
 
 The program rounds the curve value to a whole step. The hysteresis of `tsx-als` (a light change of 25 percent and a hold time) and the hysteresis band of the sensor daemon of a board stop the level from flipping between two steps.
 
