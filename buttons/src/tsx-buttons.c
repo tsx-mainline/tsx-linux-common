@@ -43,7 +43,13 @@
  *    devices). Else it has "leds no".
  *  - Brightness: "brightness N" writes /run/tsx/brightness, an absolute level.
  *    tsx-idled uses it in place of ALS or its day/night level until the next
- *    day/night change. "brightness +N|-N" and the key-strip slide are the
+ *    day/night change. It is a manual level, as the Home Assistant number
+ *    Backlight (tsx-panelctl): on a panel with a light sensor (als.state or
+ *    als.conf), while als.state does not say "auto off", it also removes the
+ *    offset and runs "tsx-als auto off" (TSX_ALS_BIN), so the switch "Auto
+ *    brightness" shows off. "brightness auto" removes the absolute level and
+ *    the offset and, with a light sensor, runs "tsx-als auto on" (back to
+ *    automatic, as the switch). "brightness +N|-N" and the key-strip slide are the
  *    local manual setting: an offset on top of ALS or the schedule
  *    (/run/tsx/brightness-offset). tsx-idled applies it at once, through
  *    inotify. The top level is the "max" line of brightness.state, else
@@ -74,7 +80,8 @@
  *
  * Env overrides for tests: TSX_INPUT_DIR, TSX_LED_DIR, TSX_BACKLIGHT_DIR,
  * TSX_RUN_DIR, TSX_IDLED_STATE, TSX_HOSTNAME, TSX_ORIENTATION_FILE,
- * TSX_BUTTONS_BOARD_CONF, TSX_PANEL_BOARD_CONF.
+ * TSX_BUTTONS_BOARD_CONF, TSX_PANEL_BOARD_CONF, TSX_ALS_BIN (tsx-als),
+ * TSX_ALS_CONF (/etc/tsx/als.conf).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -134,6 +141,7 @@ static const char *cfgfile = "/etc/tsx/buttons.conf";
 static const char *boardfile = "/etc/tsx/buttons-board.conf", *panel_board = "/etc/tsx/panel-board.conf";
 static const char *indir = "/dev/input", *leddir = "/sys/class/leds", *bldir_base = "/sys/class/backlight";
 static const char *rundir = "/run/tsx", *idled_state = "/run/tsx-idled.state";
+static const char *als_bin = "tsx-als", *als_conf = "/etc/tsx/als.conf";
 static const char *orient_file = "/etc/tsx/orientation";
 static char hostname_s[64], bldir[PATH_MAX], hdrfile[PATH_MAX], ctlpath[PATH_MAX], statepath[PATH_MAX], ovpath[PATH_MAX];
 static int verbose, have_token;
@@ -621,11 +629,46 @@ static int brightness_rel(int delta)
 	return lvl;
 }
 
+/* The light sensor: als.state of the light service, or als.conf. */
+static int als_present(void)
+{
+	char p[PATH_MAX + 16]; snprintf(p, sizeof p, "%s/als.state", rundir);
+	return !access(p, R_OK) || !access(als_conf, R_OK);
+}
+
+/* 1 if als.state says "auto off" (the switch "Auto brightness" shows off). */
+static int als_auto_off(void)
+{
+	char p[PATH_MAX + 16], line[64]; FILE *f; int off = 0;
+	snprintf(p, sizeof p, "%s/als.state", rundir);
+	if (!(f = fopen(p, "r"))) return 0;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, "auto ", 5)) { off = !strncmp(line + 5, "off", 3); break; }
+	fclose(f);
+	return off;
+}
+
+/* "tsx-als auto on|off" in a child (it saves AUTO_BRIGHTNESS and can take a
+ * second). SIGCHLD is ignored, so the child leaves no zombie. */
+static void child_als(const char *mode, const char *unused)
+{
+	(void)unused;
+	setsid();
+	execlp(als_bin, als_bin, "auto", mode, (char *)NULL);
+	logm("brightness: %s: %s", als_bin, strerror(errno));
+}
+
+static void run_child(void (*fn)(const char *, const char *), const char *a, const char *b);
+
 /* brightness +N | -N | N | auto */
 static void do_brightness(const char *arg)
 {
 	char p[PATH_MAX + 32]; int cur, max, lvl;
-	if (!strcmp(arg, "auto")) { brightness_override_clear(); brightness_offset_write(0); return; }
+	if (!strcmp(arg, "auto")) {
+		brightness_override_clear(); brightness_offset_write(0);
+		if (als_present()) { logm("brightness auto: %s auto on", als_bin); run_child(child_als, "on", NULL); }
+		return;
+	}
 	if (blanked == 1) return;
 	if (arg[0] == '+' || arg[0] == '-') { brightness_rel(atoi(arg)); return; }
 	if (!bldir[0]) find_backlight();
@@ -641,6 +684,12 @@ static void do_brightness(const char *arg)
 	write_int_path(o, lvl);
 	if (write_int_path(p, lvl)) logm("brightness: write %s: %s", p, strerror(errno));
 	logm("brightness %d -> %d (cap %d)", cur, lvl, max);
+	/* A manual level: the automatic brightness goes off (see the top). */
+	if (als_present() && !als_auto_off()) {
+		brightness_offset_write(0);
+		logm("brightness: a fixed level: %s auto off", als_bin);
+		run_child(child_als, "off", NULL);
+	}
 }
 
 /* led +N | -N | N | on | off | toggle | auto. The new level applies at once,
@@ -1306,6 +1355,7 @@ int main(int argc, char **argv)
 	ENV(indir, "TSX_INPUT_DIR"); ENV(leddir, "TSX_LED_DIR"); ENV(bldir_base, "TSX_BACKLIGHT_DIR");
 	ENV(rundir, "TSX_RUN_DIR"); ENV(idled_state, "TSX_IDLED_STATE"); ENV(orient_file, "TSX_ORIENTATION_FILE");
 	ENV(boardfile, "TSX_BUTTONS_BOARD_CONF"); ENV(panel_board, "TSX_PANEL_BOARD_CONF");
+	ENV(als_bin, "TSX_ALS_BIN"); ENV(als_conf, "TSX_ALS_CONF");
 #undef ENV
 	if (getenv("TSX_HOSTNAME")) snprintf(hostname_s, sizeof hostname_s, "%s", getenv("TSX_HOSTNAME"));
 	else if (gethostname(hostname_s, sizeof hostname_s)) strcpy(hostname_s, "tsx");

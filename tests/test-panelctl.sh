@@ -479,6 +479,58 @@ send "brightness-pct 0"; send "brightness-pct 101"; send "brightness-pct 5 extra
 [ ! -e "$T/run/brightness" ] && [ "$(grep -c 'rejected:' "$T/panelctl.log")" = $((r0 + 5)) ] && ok "5 bad brightness-pct lines rejected" || bad "bad brightness-pct lines"
 printf 'level 17\nmax 31\n' > "$T/run/brightness.state"
 
+echo "== a fixed level and the automatic brightness: the switch shows what the glass shows =="
+# The light service as the switch reaches it: "auto on|off" logs the call
+# and changes the auto line of als.state: a light service in shell at once
+# (for example the xx60), a board daemon after the reload of tsx-config apply.
+cat > "$T/bin/tsx-als" <<EOF
+#!/bin/sh
+echo "tsx-als \$*" >> "$T/cmds.log"
+[ "\$1" = auto ] && sed -i "s/^auto .*/auto \$2/" "$T/run/als.state"
+exit 0
+EOF
+chmod +x "$T/bin/tsx-als"
+printf 'level 2400\nbase 2400\noffset 0\noverride 0\nmax 4095\nmin 1\n' > "$T/run/brightness.state"
+printf 'raw 900.00\nreport 900\nauto on\n' > "$T/run/als.state"
+rm -f "$T/run/brightness"; echo 300 > "$T/run/brightness-offset"; : > "$T/cmds.log"
+send "brightness-pct 1"
+[ "$(cat "$T/run/brightness" 2>/dev/null)" = 1 ] && ok "brightness-pct 1 writes the fixed level 1" || bad "brightness-pct 1: '$(cat "$T/run/brightness" 2>/dev/null)'"
+[ "$(cat "$T/cmds.log")" = "tsx-als auto off" ] && ok "brightness-pct with auto on runs tsx-als auto off (the path of the switch)" || bad "brightness-pct, auto on: '$(cat "$T/cmds.log")'"
+[ "$($PCTL get als-auto)" = off ] && ok "get als-auto (the Home Assistant switch): off after a fixed level" || bad "als-auto after brightness-pct: $($PCTL get als-auto)"
+[ ! -e "$T/run/brightness-offset" ] && ok "the fixed level removes the offset" || bad "offset left next to the fixed level: $(cat "$T/run/brightness-offset")"
+: > "$T/cmds.log"
+send "brightness-pct 60"; send "brightness 2000"
+[ ! -s "$T/cmds.log" ] && [ "$(cat "$T/run/brightness")" = 2000 ] && ok "with auto off already, brightness-pct and brightness run no tsx-als" || bad "auto off: '$(cat "$T/cmds.log")', level $(cat "$T/run/brightness")"
+echo 40 > "$T/run/brightness-offset"
+send "als auto on"
+[ ! -e "$T/run/brightness" ] && [ ! -e "$T/run/brightness-offset" ] && ok "als auto on removes the fixed level and the offset" || bad "als auto on left: $(cd "$T/run" && ls brightness brightness-offset 2>/dev/null | tr '\n' ' ')"
+[ "$(cat "$T/cmds.log")" = "tsx-als auto on" ] && [ "$($PCTL get als-auto)" = on ] && ok "als auto on runs tsx-als auto on" || bad "als auto on: '$(cat "$T/cmds.log")'"
+# the state of unit 2 on 2026-11-21: auto on, and a fixed level from before this change
+echo 16 > "$T/run/brightness"; : > "$T/cmds.log"
+send "als auto on"
+[ ! -e "$T/run/brightness" ] && ok "als auto on with auto on already: the old fixed level goes" || bad "als auto on kept the old fixed level"
+send "brightness-offset 120"
+[ "$(cat "$T/run/brightness-offset" 2>/dev/null)" = 120 ] && [ "$($PCTL get als-auto)" = on ] && [ "$(grep -c 'auto off' "$T/cmds.log")" = 0 ] \
+	&& ok "the slider (brightness-offset) with auto on: an offset, the switch stays on" || bad "offset with auto on: $(cat "$T/run/brightness-offset" 2>/dev/null), $($PCTL get als-auto)"
+send "als auto off"
+[ "$(cat "$T/run/brightness-offset" 2>/dev/null)" = 120 ] && [ "$($PCTL get als-auto)" = off ] && ok "als auto off: as before (only the light service)" || bad "als auto off"
+# a panel with a sensor and no als.state (the light service has not started):
+# the fixed level still turns the setting off
+send "als auto on"; rm -f "$T/run/als.state"; printf 'ALS_AUTO=1\n' > "$T/als.conf"; : > "$T/cmds.log"
+env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run" TSX_ALS_CONF="$T/als.conf" TSX_PANELCTL_ONESHOT=1 TSX_PANELCTL="$T/oneshot.fifo" \
+	busybox sh "$SCRIPT" > "$T/oneshot.log" 2>&1 &
+os=$!; for _ in $(seq 1 20); do [ -p "$T/oneshot.fifo" ] && grep -q "listening on" "$T/oneshot.log" && break; sleep 0.1; done
+echo "brightness-pct 30" > "$T/oneshot.fifo"; wait $os
+grep -qx 'tsx-als auto off' "$T/cmds.log" && ok "a sensor without als.state: brightness-pct still runs tsx-als auto off" || bad "no als.state: '$(cat "$T/cmds.log")'"
+# a panel without a sensor: nothing for the light service
+rm -f "$T/als.conf" "$T/run/brightness"; : > "$T/cmds.log"
+send "brightness-pct 30"; echo 5 > "$T/run/brightness-offset"; send "als auto on"
+[ -e "$T/run/brightness" ] && [ -e "$T/run/brightness-offset" ] && ! grep -q 'auto off' "$T/cmds.log" \
+	&& ok "a panel without a light sensor: brightness-pct runs no tsx-als auto off, als auto on removes nothing" || bad "no sensor: '$(cat "$T/cmds.log")'"
+rm -f "$T/run/brightness" "$T/run/brightness-offset"
+printf '#!/bin/sh\necho "tsx-als $*" >> "%s/cmds.log"\n' "$T" > "$T/bin/tsx-als"
+printf 'level 17\nmax 31\n' > "$T/run/brightness.state"
+
 echo "== dim-timeout and dim-level: panel.conf through tsx-config =="
 : > "$T/cmds.log"
 send "dim-timeout 45"; send "dim-level 30"

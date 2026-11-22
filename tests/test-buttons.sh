@@ -69,9 +69,13 @@ python3 $HERE/fakesrv.py $HA_PORT $CDP_PORT $T/log & PIDS="$PIDS $!"
 TSX_INPUT_DIR=$T/idled-input TSX_BACKLIGHT_DIR=$T/bl TSX_STATE_FILE=$T/idled.state TSX_RUN_DIR=$T/run \
 	$T/tsx-idled -c $T/kiosk.conf -v 2>$T/idled.log & PIDS="$PIDS $!"
 sleep 0.5
+# The light service: "auto on|off" logs and changes the auto line of als.state
+# (a light sensor exists only while the test writes als.state; no als.conf).
+printf '#!/bin/sh\necho "auto $2" >> %s/als.log\nsed -i "s/^auto .*/auto $2/" %s/run/als.state\n' "$T" "$T" > $T/tsx-als; chmod +x $T/tsx-als
 BENV="TSX_INPUT_DIR=$T/input TSX_LED_DIR=$T/leds TSX_BACKLIGHT_DIR=$T/bl TSX_RUN_DIR=$T/run
 	TSX_IDLED_STATE=$T/idled.state TSX_HOSTNAME=testpanel TSX_ORIENTATION_FILE=$T/orientation
-	TSX_BUTTONS_BOARD_CONF=$T/buttons-board.conf TSX_PANEL_BOARD_CONF=$T/panel-board.conf"
+	TSX_BUTTONS_BOARD_CONF=$T/buttons-board.conf TSX_PANEL_BOARD_CONF=$T/panel-board.conf
+	TSX_ALS_BIN=$T/tsx-als TSX_ALS_CONF=$T/als.conf"
 env $BENV $T/tsx-buttons -c $T/buttons.conf -v 2>$T/buttons.log & BPID=$!; PIDS="$PIDS $BPID"
 exec 7<>$T/input/event0
 key() { python3 -c 'import struct,sys,time; t=time.time(); sys.stdout.buffer.write(struct.pack("llHHi",int(t),0,1,int(sys.argv[1]),int(sys.argv[2]))+struct.pack("llHHi",int(t),0,0,0,0))' "$@" >&7; }
@@ -149,6 +153,22 @@ press $X2 0.6; sleep 0.8
 [ ! -e $T/run/brightness ] && [ ! -e $T/run/brightness-offset ] || fail "extra2 long: brightness auto left a file"
 [ "$(bl)" = $BASE ] || fail "extra2 long: brightness $(bl), want $BASE"
 ok "brightness 99 stops at the max of brightness.state (19, not the device 25). brightness auto goes back"
+[ ! -e $T/als.log ] || fail "no light sensor: tsx-als ran: $(cat $T/als.log)"
+ok "no light sensor: brightness N and brightness auto run no tsx-als"
+# With a light sensor: brightness N is a manual level and turns auto off, brightness auto turns it on
+printf 'raw 900.00\nreport 900\nauto on\n' > $T/run/als.state; echo 3 > $T/run/brightness-offset; sleep 0.4
+press $X2 0.1; sleep 0.8
+[ "$(cat $T/run/brightness 2>/dev/null)" = 19 ] && [ "$(bl)" = 19 ] || fail "sensor: brightness 99: override '$(cat $T/run/brightness 2>/dev/null)', glass $(bl)"
+[ "$(cat $T/als.log 2>/dev/null)" = "auto off" ] && grep -qx 'auto off' $T/run/als.state || fail "sensor: brightness N did not run tsx-als auto off: '$(cat $T/als.log 2>/dev/null)'"
+[ ! -e $T/run/brightness-offset ] || fail "sensor: brightness N left the offset"
+press $X2 0.1; sleep 0.8
+[ "$(nl_ $T/als.log)" = 1 ] || fail "auto off already: tsx-als ran again: $(cat $T/als.log)"
+ok "light sensor, auto on: brightness 99 -> the fixed level 19, the offset goes, tsx-als auto off (once; not with auto off already)"
+press $X2 0.6; sleep 0.8
+[ ! -e $T/run/brightness ] && [ ! -e $T/run/brightness-offset ] && [ "$(bl)" = $BASE ] || fail "sensor: brightness auto left a file or the glass is $(bl)"
+[ "$(tail -n 1 $T/als.log)" = "auto on" ] && grep -qx 'auto on' $T/run/als.state || fail "sensor: brightness auto did not run tsx-als auto on: $(cat $T/als.log)"
+ok "light sensor: brightness auto -> no fixed level, no offset, tsx-als auto on (the switch shows on)"
+rm -f $T/run/als.state $T/als.log
 
 # Taps with SLIDE_STEP=0: the keys 2 and 3 in a row are two presses, no slide.
 nh=$(nl_ $T/log/ha.log); b0=$(bl)

@@ -74,12 +74,18 @@ case "\$2" in status) exit 1;; *) exit 0;; esac
 EOF
 # tsx-panelctl: "state" prints the controls of a kiosk panel with the
 # lights of a panel app, "send" logs the command. The two update lines
-# show only when the file update.lines exists.
+# show only when the file update.lines exists. With "auto on" in als.state,
+# "send brightness-pct N" acts like the daemon: a moment later tsx-als auto
+# off saves AUTO_BRIGHTNESS=off in panel.conf and als.state says auto off.
 cat > "$T/bin/tsx-panelctl" <<EOF
 #!/bin/sh
 case "\$1" in
 state) printf 'owner kiosk\nscreen on\nbacklight-pct 40\nblank-timeout 300\nvolume 55\nmute off\nledbar 100 50 0\nkeypad-led 128 unknown\nlights off 40 1 2 3\n'; [ ! -f "$T/update.lines" ] || cat "$T/update.lines";;
-send) shift; echo "send \$*" >> "$T/panelctl.log";;
+send) shift; echo "send \$*" >> "$T/panelctl.log"
+	if [ "\$1" = brightness-pct ] && grep -qx 'auto on' "$T/run/tsx/als.state" 2>/dev/null; then
+		( sleep 0.6; TSX_CONF="$CONF" "$T/bin/tsx-config" set AUTO_BRIGHTNESS off >/dev/null 2>&1
+		  sed -i 's/^auto on$/auto off/' "$T/run/tsx/als.state" ) </dev/null >/dev/null 2>&1 &
+	fi;;
 *) exit 2;;
 esac
 EOF
@@ -413,6 +419,35 @@ j = r.json()
 ok(r.status == 200 and j.get("revision_before") == s.get("revision") and j.get("revision") != j.get("revision_before"),
    "a time goes to panel.conf and gives the new revision: %s" % r.body)
 ok('BLANK_TIMEOUT="120"' in open(CONF).read(), "BLANK_TIMEOUT=120 in panel.conf")
+print("== the brightness slider with Auto brightness on: the next form save is taken ==")
+# The page keeps the revision of the answer when revision_before is its own revision (setPanel).
+def page_rev(page, j):
+    return j.get("revision") if j.get("revision") and j.get("revision_before") == page else page
+ALS = T + "/run/tsx/als.state"
+open(ALS, "w").write("raw 900.00\nreport 900\nauto on\n")
+s = req("GET", "/setup/api/state", cookies=E).json()
+t0 = time.monotonic()
+r = post("/setup/api/panel", {"control": "backlight", "value": 30}, E)
+j = r.json()
+ok(r.status == 200 and j.get("revision_before") == s.get("revision") and j.get("revision") not in (None, s.get("revision")),
+   "auto on: the answer has the revision before and after the change of panel.conf: %s" % r.body)
+ok(j.get("fields") == {"AUTO_BRIGHTNESS": "off"} and 'AUTO_BRIGHTNESS="off"' in open(CONF).read().split("\n"),
+   "and the new AUTO_BRIGHTNESS (off), as in panel.conf: %s" % j.get("fields"))
+ok(time.monotonic() - t0 < 5, "it waited only until the change (%.1f s)" % (time.monotonic() - t0))
+for _ in range(50):    # the user saves later: the change of the daemon is in panel.conf by then
+    if 'AUTO_BRIGHTNESS="off"' in open(CONF).read().split("\n"):
+        break
+    time.sleep(0.1)
+r = post("/setup/api/submit", {"revision": page_rev(s.get("revision"), j), "fields": {"MQTT_HOST": "mq2.example"}}, E)
+ok(r.status == 200 and 'MQTT_HOST="mq2.example"' in open(CONF).read(), "the next form save of the page is taken, no 409: %d %s" % (r.status, r.body))
+s = req("GET", "/setup/api/state", cookies=E).json()
+t0 = time.monotonic()
+r = post("/setup/api/panel", {"control": "backlight", "value": 60}, E)
+j = r.json()
+ok(r.status == 200 and "revision" not in j and "fields" not in j and time.monotonic() - t0 < 2,
+   "auto off already: no wait, no revision (panel.conf does not change): %s" % r.body)
+ok(req("GET", "/setup/api/state", cookies=E).json().get("revision") == s.get("revision"), "the revision did not move")
+os.remove(ALS)
 for control, value, want in (("update_mode", "manual", 'UPDATE_MODE="manual"'), ("update_mode", "auto", 'UPDATE_MODE="auto"'),
                              ("auto_restart", False, 'UPDATE_AUTO_RESTART="off"'), ("auto_restart", True, 'UPDATE_AUTO_RESTART="on"')):
     s = req("GET", "/setup/api/state", cookies=E).json()

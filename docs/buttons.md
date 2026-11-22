@@ -121,7 +121,7 @@ The Default column shows the value that the template or the board layer sets, el
 | `home` | Opens `KIOSK_URL`. |
 | `reload` | Reloads the page. |
 | `blank on\|off\|toggle` | Blanks or wakes the screen. |
-| `brightness +N\|-N\|N\|auto` | Changes the backlight. `+N` and `-N` are an offset on top of the light sensor or the schedule. `N` is a fixed level until the next change from day to night. |
+| `brightness +N\|-N\|N\|auto` | Changes the backlight. `+N` and `-N` are an offset on top of the light sensor or the schedule. `N` is a fixed level until the next change from day to night. On a panel with a light sensor, `N` also turns the automatic brightness off, and `auto` removes the fixed level and the offset and turns it on (see [adaptive-brightness.md](adaptive-brightness.md#a-fixed-level-and-the-automatic-brightness)). |
 | `led +N\|-N\|N\|on\|off\|toggle\|auto` | Overrides the level of the key LEDs. |
 | `overlay full\|slider\|hide\|toggle` | Controls the quick-settings overlay. |
 | `none` | Does nothing. |
