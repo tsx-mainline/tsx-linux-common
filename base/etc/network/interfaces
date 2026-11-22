@@ -7,6 +7,11 @@ iface lo inet loopback
 # this) as the DHCP hostname option.
 # udhcpc-opts: also ask for the NTP servers (option 42).
 # /etc/udhcpc/post-bound/tsx-ntp hands them to chrony.
+# -A 3: when a round of discovers (3 x 3 s) gets no lease, try again after
+# 3 s, not after the default 20 s. ifupdown-ng runs udhcpc with -b, so it is
+# in the background by then. After a power cycle the uplink can come up just
+# after the first round, and with 20 s the lease came about 20 s late (the
+# kiosk, NTP and the other network services had no network until then).
 auto eth0
 iface eth0 inet dhcp
-	udhcpc-opts -O ntpsrv
+	udhcpc-opts -O ntpsrv -A 3
