@@ -23,7 +23,16 @@ grep -q '^sourcedir /run/chrony-dhcp$' "$C" && ok "sourcedir /run/chrony-dhcp" |
 [ "$(grep -n '^sourcedir' "$C" | cut -d: -f1)" -lt "$(grep -n '^pool' "$C" | cut -d: -f1)" ] && ok "DHCP sources before the pool" || bad "sourcedir after pool"
 grep -q '^makestep 1 -1$' "$C" && ok "makestep 1 -1" || bad "no makestep 1 -1"
 grep -q '^initstepslew' "$C" && bad "initstepslew is back" || ok "no initstepslew"
-grep -q '^[[:space:]]*udhcpc-opts -O ntpsrv$' "$(P etc/network/interfaces)" && ok "udhcpc asks for option 42" || bad "no udhcpc-opts -O ntpsrv"
+I=$(P etc/network/interfaces)
+grep -q '^[[:space:]]*udhcpc-opts -O ntpsrv -A 3$' "$I" && ok "udhcpc asks for option 42, back-off 3 s" || bad "no udhcpc-opts -O ntpsrv -A 3"
+[ "$(grep -c '^[[:space:]]*udhcpc-opts' "$I")" = 1 ] && ok "one udhcpc-opts line" || bad "want one udhcpc-opts line"
+# The options must be ones that busybox udhcpc takes (when this host has busybox).
+if command -v busybox >/dev/null 2>&1 && busybox udhcpc --help 2>&1 | grep -q -- "-A SEC"; then
+	h=$(busybox udhcpc --help 2>&1)
+	for o in $(sed -n 's/^[[:space:]]*udhcpc-opts //p' "$I"); do
+		case "$o" in -?) echo "$h" | grep -q -- "^[[:space:]]*$o " && ok "busybox udhcpc knows $o" || bad "busybox udhcpc has no $o";; esac
+	done
+fi
 for d in post-bound post-renew; do
 	h=$(P etc/udhcpc/)$d/tsx-ntp
 	[ -x "$h" ] && grep -q '^exec /usr/local/sbin/tsx-dhcp-ntp$' "$h" && ok "udhcpc $d hook" || bad "udhcpc $d hook"
