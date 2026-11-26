@@ -24,6 +24,9 @@
 #  - the Panel section: the controls of `tsx-panelctl state`, each change,
 #    the times and the update settings through tsx-config, a panel with no
 #    update lines in the state, and the allowlist of the helper command
+#  - loopback: only the Host 127.0.0.1, localhost or [::1] with the port of
+#    the page; another name (DNS rebinding of a page in the kiosk browser) gets
+#    403 before any route, with no CSRF token and no cookie
 # No token of Home Assistant may appear in a log or an answer.
 set -uo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -534,6 +537,28 @@ ok(req("GET", "/setup/api/state", port=PORT2, cookies=Y).json().get("need_pairin
 print("== the rate limit of the login ==")
 codes = [req("GET", "/setup/login").status for _ in range(22)]
 ok(429 in codes, "too many logins from one address: 429 (%s)" % codes[-3:])
+
+print("== loopback: the Host must be this server (DNS rebinding) ==")
+LO = "127.0.0.1"
+for h in ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT, "LOCALHOST:%d" % PORT):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 200 and r.json().get("csrf"), "loopback with the Host %s: 200 and the token" % h)
+for h in ("evil.example:%d" % PORT, "127.0.0.1.evil.example:%d" % PORT, "127.0.0.1:%d" % (PORT + 1), "127.0.0.1", "localhost"):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 403 and "csrf" not in r.body and not r.cookies,
+       "loopback with the Host %r: 403, no token, no cookie (%d %s)" % (h, r.status, r.cookies))
+r = req("GET", "/setup", source=LO, host="evil.example:%d" % PORT)
+ok(r.status == 403 and "<form" not in r.body, "loopback GET /setup with another Host: 403, no page")
+tok = req("GET", "/setup/api/state", source=LO).json().get("csrf") or ""
+cfg0 = open(CONF).read()
+r = req("POST", "/setup/api/submit", source=LO, host="evil.example:%d" % PORT, data={"PANEL_NAME": "REBOUND"},
+        headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
+ok(r.status == 403 and open(CONF).read() == cfg0, "loopback POST with another Host and the right token: 403, panel.conf unchanged")
+r = req("POST", "/setup/api/panel", source=LO, host="evil.example:%d" % PORT, data={"control": "screen", "on": False},
+        headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
+ok(r.status == 403, "loopback POST /setup/api/panel with another Host: 403")
+r = req("GET", "/setup/api/state", host="evil.example:%d" % PORT)
+ok(r.status == 200, "a LAN request is not judged by its Host here (its own rules hold): %d" % r.status)
 
 print("== no token in a log or an answer ==")
 logs = "".join(open(T + "/" + f).read() for f in os.listdir(T) if f.endswith(".log") and f != "ha.log")

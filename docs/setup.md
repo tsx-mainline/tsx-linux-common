@@ -13,6 +13,8 @@ The page is always on the LAN when the panel knows the URL of its Home Assistant
 
 `TSX_SETUP_LAN=off` in `/etc/tsx/setup.conf` keeps the page off the LAN, also for the login. `TSX_SETUP_HA_LOGIN=off` turns off the login with Home Assistant and keeps the pairing code.
 
+A loopback request must name the server in its `Host` header: `127.0.0.1`, `localhost` or `[::1]` with the port of the page (no port only when the port is 80). The kiosk opens `http://127.0.0.1:PORT/setup`. Any other name gets 403 before any route, with no CSRF token and no cookie. Loopback needs no login, so a page in the kiosk browser whose name resolves to `127.0.0.1` later (DNS rebinding) must not be able to read the token of loopback and save settings.
+
 ## Configured: the setup is done
 
 A panel is configured when the file `/data/tsx/setup-done` exists. That is the one rule (`base/usr/local/lib/tsx/setup-state.sh`). It decides if the pairing code works, if the LAN window is open while no `tsx-config setup` window is open, and if the panel app shows the setup bar (`screen.json`).
