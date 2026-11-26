@@ -276,6 +276,10 @@ print("== no plugin of tsx-ha: the origin of KIOSK_URL gives no login ==")
 s = wait_state_lo(lambda s: s.get("lan_allowed") is False, PORT3)
 ok(s.get("configured") is True and s.get("login") is False and s.get("lan_allowed") is False,
    "configured, KIOSK_URL set, no HA_URL, no plugin: login false, the LAN not allowed: %s" % s)
+# ServerManager rebinds on its own poll (about 1 s): wait for the loopback bind
+t3 = time.time()
+while listens_lan(PORT3) and time.time() - t3 < 20:
+    time.sleep(0.5)
 ok(not listens_lan(PORT3), "the page of a panel without tsx-ha is not on the LAN (loopback only)")
 
 print("== HA_URL wins over KIOSK_URL ==")

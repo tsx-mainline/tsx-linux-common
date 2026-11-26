@@ -8,7 +8,8 @@ adds these fields:
 
   * the Home Assistant URL, with "Find it automatically" and "Check"
   * the Home Assistant URL of "Log in with Home Assistant" (HA_URL, see
-    docs/setup.md), when it is not the origin of the page URL
+    docs/setup.md), when it is not the origin of the page URL (the origin of
+    the page URL counts for that login only while this plugin is loaded)
   * how the panel logs in (login form, long-lived token, trusted network)
   * the voice assistant and its wake word
   * the Bluetooth proxy (on, off or the default of the board)

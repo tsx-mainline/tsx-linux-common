@@ -893,6 +893,9 @@ def load_plugins(path=None):
     return plugins
 
 
+# False until the plugins are loaded: a plugin whose init asks for the login
+# (ctx.login_available) gets the rule of a panel without tsx-ha, never an error
+HA_PLUGIN = False
 PLUGINS = load_plugins()
 # the plugin of tsx-ha is loaded (the Home Assistant layer): the origin of the
 # page URL may be the Home Assistant of the login (ha_url_from)

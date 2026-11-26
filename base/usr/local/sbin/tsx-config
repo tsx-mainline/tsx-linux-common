@@ -70,7 +70,8 @@
 # HA_URL: the URL of the Home Assistant of this panel, only the scheme, the
 #   host and the port (https://ha.example.org:8123). The setup page sends a
 #   visitor there for "Log in with Home Assistant" (docs/setup.md). Empty =
-#   the origin of KIOSK_URL. No service gets a file for it.
+#   the origin of KIOSK_URL (for the setup login only on a panel with tsx-ha).
+#   No service gets a file for it.
 # HA_TRANSPORT (esphome|mqtt|both), see docs/esphome.md:
 #   esphome = one zero-config Home Assistant device over the ESPHome native
 #             API, with no broker. It is tsx-esphome, or the voice satellite
