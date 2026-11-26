@@ -74,7 +74,11 @@ The panel uses the first of these values:
 2. The origin of `KIOSK_URL` of `panel.conf`.
 3. The origin of `KIOSK_URL` of `/etc/kiosk.conf`, else of the defaults file of `kiosk.conf` (the image default of a kiosk panel).
 
-A kiosk panel that shows Home Assistant needs no `HA_URL`. A panel with the native panel app has no `KIOSK_URL`. Set `HA_URL` on it once: on the setup page with the pairing code, or over ssh with `tsx-config set HA_URL URL` and `tsx-config apply`. An install that writes `panel.conf` can set it too. After that, the panel needs no code again.
+Items 2 and 3 count only on a panel with the package tsx-ha (its setup plugin). A panel without the Home Assistant
+layer (a kiosk or console profile) can show any page, and the server of that page must not get a login to the setup
+page. On such a panel only `HA_URL` gives the login: set it with `tsx-config set HA_URL URL` and `tsx-config apply`.
+
+A kiosk panel with tsx-ha that shows Home Assistant needs no `HA_URL`. A panel with the native panel app has no `KIOSK_URL`. Set `HA_URL` on it once: on the setup page with the pairing code, or over ssh with `tsx-config set HA_URL URL` and `tsx-config apply`. An install that writes `panel.conf` can set it too. After that, the panel needs no code again.
 
 Only a person who can already change the panel sets `HA_URL` or `KIOSK_URL`. The panel never takes the URL from the network (for example from mDNS discovery). A false Home Assistant on the LAN could otherwise give a login to the page.
 

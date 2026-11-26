@@ -6,7 +6,9 @@
 # covers:
 #  - the HA URL: none (the pairing code only), the origin of KIOSK_URL, and
 #    HA_URL (it wins); the page is on the LAN with no pairing window; a page
-#    URL alone does not close the pairing code, tsx-config setup-done does
+#    URL alone does not close the pairing code, tsx-config setup-done does;
+#    a panel without the plugin of tsx-ha (a kiosk or console profile) takes
+#    only HA_URL, never the origin of KIOSK_URL
 #  - the login: the redirect to Home Assistant (client_id = the origin of
 #    the page, redirect_uri on the same host), the return, the exchange of
 #    the code, the admin check over the websocket API, the revoke of the
@@ -60,7 +62,7 @@ print(s.getsockname()[1])
 s.close()
 "; }
 
-mkdir -p "$T/run/tsx" "$T/bin" "$T/zoneinfo" "$T/h2" "$T/h3"
+mkdir -p "$T/run/tsx" "$T/bin" "$T/zoneinfo" "$T/h2" "$T/h3" "$T/h4" "$T/noplugins"
 CONF="$T/panel.conf"
 touch "$T/zoneinfo/UTC"
 cat > "$T/bin/tsx-config" <<EOF
@@ -91,9 +93,10 @@ esac
 EOF
 chmod +x "$T/bin/"*
 
-PORT=$(free_port); PORT2=$(free_port); HAPORT=$(free_port)
+PORT=$(free_port); PORT2=$(free_port); PORT3=$(free_port); HAPORT=$(free_port)
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT" > "$T/setup.conf"
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT2" > "$T/setup2.conf"
+printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT3" > "$T/setup3.conf"
 
 # start_helper LOG REQ RESP [RUN_DIR]: RUN_DIR (default the run folder of
 # tsx-setupd) holds the salt and the time file of "rev". A helper that serves
@@ -114,10 +117,11 @@ start_helper() {  # LOG REQ RESP [RUN_DIR]
 }
 start_setupd() {  # LOG CONF REQ RESP [ENV...]
 	local log=$1 conf=$2 req=$3 resp=$4; shift 4
-	env "$@" TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$T/run/tsx" TSX_ZONEINFO_DIR="$T/zoneinfo" \
+	# the plugins of tsx-ha, unless the caller names another folder in ENV
+	env TSX_SETUP_PLUGIN_DIR="$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")" "$@" \
+		TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$T/run/tsx" TSX_ZONEINFO_DIR="$T/zoneinfo" \
 		TSX_SETUP_CONF="$conf" TSX_SETUP_NO_ZEROCONF=1 TSX_KIOSK_CONF="$T/kiosk.conf" TSX_SETUP_STATE_DIR="$T/state-$PORT" \
 		TSX_SETUP_HELPER_REQ="$req" TSX_SETUP_HELPER_RESP="$resp" \
-		TSX_SETUP_PLUGIN_DIR="$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")" \
 		python3 "$SETUPD" > "$log" 2>&1 &
 	PIDS="$PIDS $!"
 	for _ in $(seq 1 100); do grep -q "listening on" "$log" 2>/dev/null && return 0; sleep 0.1; done
@@ -126,6 +130,7 @@ start_setupd() {  # LOG CONF REQ RESP [ENV...]
 start_helper "$T/helper.log" "$T/run/tsx/setup-helper" "$T/run/tsx/setup-helper.resp" || { echo "FAIL: helper"; cat "$T/helper.log"; exit 1; }
 start_helper "$T/helper2.log" "$T/h2/req" "$T/h2/resp" || { echo "FAIL: helper 2"; exit 1; }
 start_helper "$T/helper3.log" "$T/h3/req" "$T/h3/resp" "$T/h3/run" || { echo "FAIL: helper 3"; exit 1; }
+start_helper "$T/helper4.log" "$T/h4/req" "$T/h4/resp" "$T/h4/run" || { echo "FAIL: helper 4"; exit 1; }
 python3 "$HERE/tests/fake-ha.py" "$HAPORT" "$T/ha.log" > "$T/fake-ha.out" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 50); do grep -q listening "$T/fake-ha.out" 2>/dev/null && break; sleep 0.1; done
@@ -133,12 +138,15 @@ start_setupd "$T/setupd.log" "$T/setup.conf" "$T/run/tsx/setup-helper" "$T/run/t
 	TSX_SETUP_SESSION=600 TSX_SETUP_IDLE=600 || { echo "FAIL: tsx-setupd"; cat "$T/setupd.log"; exit 1; }
 start_setupd "$T/setupd2.log" "$T/setup2.conf" "$T/h3/req" "$T/h3/resp" \
 	TSX_SETUP_SESSION=9 TSX_SETUP_IDLE=5 || { echo "FAIL: tsx-setupd 2"; cat "$T/setupd2.log"; exit 1; }
+# a panel without the plugin of tsx-ha (a kiosk or console profile)
+start_setupd "$T/setupd3.log" "$T/setup3.conf" "$T/h4/req" "$T/h4/resp" \
+	TSX_SETUP_PLUGIN_DIR="$T/noplugins" || { echo "FAIL: tsx-setupd 3"; cat "$T/setupd3.log"; exit 1; }
 
-export T PORT PORT2 HAPORT LANIP CONF
+export T PORT PORT2 PORT3 HAPORT LANIP CONF
 PATH="$T/bin:$PATH" python3 - <<'PYEOF'
 import hashlib, http.client, json, os, re, subprocess, sys, time, urllib.parse
-T, PORT, PORT2, HAPORT, LANIP, CONF = (os.environ[k] for k in ("T", "PORT", "PORT2", "HAPORT", "LANIP", "CONF"))
-PORT, PORT2, HAPORT = int(PORT), int(PORT2), int(HAPORT)
+T, PORT, PORT2, PORT3, HAPORT, LANIP, CONF = (os.environ[k] for k in ("T", "PORT", "PORT2", "PORT3", "HAPORT", "LANIP", "CONF"))
+PORT, PORT2, PORT3, HAPORT = int(PORT), int(PORT2), int(PORT3), int(HAPORT)
 N = F = 0
 def ok(cond, text):
     global N, F
@@ -207,6 +215,15 @@ def wait_state(pred, port=PORT, cookies=None, limit=15):
             return s
         time.sleep(0.5)
 
+def wait_state_lo(pred, port, limit=20):
+    """wait_state over loopback (a page that is not on the LAN answers there only)"""
+    end = time.time() + limit
+    while True:
+        s = req("GET", "/setup/api/state", port=port, source="127.0.0.1").json()
+        if pred(s) or time.time() > end:
+            return s
+        time.sleep(0.5)
+
 def listens_lan(port):
     out = subprocess.run(["sh", "-c", "ss -ltn 2>/dev/null"], capture_output=True, text=True).stdout
     return re.search(r"0\.0\.0\.0:%d\b" % port, out) is not None
@@ -255,10 +272,22 @@ ok(r.status == 200 and "Log in with Home Assistant" in r.body, "GET /setup from 
 r = req("POST", "/setup/api/pair", data={"code": "123456"})
 ok(r.status == 403, "the pairing code is refused outside the window (%d)" % r.status)
 
+print("== no plugin of tsx-ha: the origin of KIOSK_URL gives no login ==")
+s = wait_state_lo(lambda s: s.get("lan_allowed") is False, PORT3)
+ok(s.get("configured") is True and s.get("login") is False and s.get("lan_allowed") is False,
+   "configured, KIOSK_URL set, no HA_URL, no plugin: login false, the LAN not allowed: %s" % s)
+ok(not listens_lan(PORT3), "the page of a panel without tsx-ha is not on the LAN (loopback only)")
+
 print("== HA_URL wins over KIOSK_URL ==")
 tcfg_set("HA_URL", "http://localhost:%d" % HAPORT)
 s = wait_state(lambda s: s.get("ha_host") == "localhost:%d" % HAPORT)
 ok(s.get("ha_host") == "localhost:%d" % HAPORT, "ha_host is the host of HA_URL: %s" % s.get("ha_host"))
+s3 = wait_state_lo(lambda s: s.get("login") is True, PORT3)
+t3 = time.time()
+while not listens_lan(PORT3) and time.time() - t3 < 20:
+    time.sleep(0.5)
+ok(s3.get("login") is True and s3.get("lan_allowed") is True and listens_lan(PORT3),
+   "no plugin of tsx-ha: an HA_URL that a person set gives the login, on the LAN: %s" % s3)
 
 print("== the login: redirect, return, code, admin check, revoke, session ==")
 r = req("GET", "/setup/login")

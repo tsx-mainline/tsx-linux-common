@@ -21,7 +21,10 @@ code of tsx-setupd never names Home Assistant, MQTT or voice.
 
 What a plugin gives to tsx-setupd (all names are optional except NAME):
 
-  NAME               the name of the plugin
+  NAME               the name of the plugin. NAME "ha" (this file) also lets
+                     "Log in with Home Assistant" take the origin of the page
+                     URL when HA_URL is empty (docs/setup.md); without this
+                     plugin only HA_URL gives that login
   init(ctx)          called once. ctx.validate(key, value) runs the check of
                      tsx-config. ctx.show() returns the panel.conf values
                      (secrets masked). ctx.no_zeroconf is the test switch.

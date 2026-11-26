@@ -16,8 +16,9 @@ of tsx-linux-common):
   * From a laptop or phone on the LAN (http://<panel-ip>:PORT/setup), with
     one of two logins:
       - "Log in with Home Assistant" (login_available() below): when the
-        panel knows the URL of its Home Assistant (panel.conf HA_URL, else
-        the origin of KIOSK_URL), the page is always on. A visitor logs in
+        panel knows the URL of its Home Assistant (panel.conf HA_URL, else,
+        with the plugin of tsx-ha only, the origin of KIOSK_URL), the page
+        is always on. A visitor logs in
         at that Home Assistant (its OAuth / IndieAuth flow, client_id = the
         origin of this page). tsx-setupd exchanges the code for tokens, asks
         the websocket API of Home Assistant if the user is an
@@ -478,9 +479,15 @@ def ha_url_from(shown):
     """The URL of the Home Assistant of this panel, for the login: HA_URL of
     panel.conf, else the origin of the page URL of the kiosk (KIOSK_URL of
     panel.conf, else of /etc/kiosk.conf). None when the panel has neither.
-    Only the origin counts ("https://ha.example.org:8123")."""
-    for v in (shown.get("HA_URL"), shown.get("KIOSK_URL"),
-              kiosk_conf_get("KIOSK_URL") if kiosk_enabled() else None):
+    Only the origin counts ("https://ha.example.org:8123").
+    The page URL counts only with the plugin of tsx-ha (NAME "ha"): a panel
+    without the Home Assistant layer (the kiosk or console profile) can show
+    any page, and the server of that page must not get a login to this page.
+    There, only an HA_URL that a person set gives the login."""
+    vals = [shown.get("HA_URL")]
+    if HA_PLUGIN:
+        vals += [shown.get("KIOSK_URL"), kiosk_conf_get("KIOSK_URL") if kiosk_enabled() else None]
+    for v in vals:
         url = setup_ha_login.normalize_ha_url(v) if v and v.strip() else None
         if url:
             return url
@@ -887,6 +894,9 @@ def load_plugins(path=None):
 
 
 PLUGINS = load_plugins()
+# the plugin of tsx-ha is loaded (the Home Assistant layer): the origin of the
+# page URL may be the Home Assistant of the login (ha_url_from)
+HA_PLUGIN = any(getattr(p, "NAME", None) == "ha" for p in PLUGINS)
 SIMPLE_KEYS = BASE_SIMPLE_KEYS + [k for p in PLUGINS for k in getattr(p, "SIMPLE_KEYS", [])]
 CLEARABLE_BLANK = set(BASE_CLEARABLE_BLANK).union(*[set(getattr(p, "CLEARABLE_BLANK", ())) for p in PLUGINS])
 STATE_KEYS = set(BASE_STATE_KEYS).union(*[set(getattr(p, "STATE_KEYS", getattr(p, "SIMPLE_KEYS", ()))) for p in PLUGINS])
