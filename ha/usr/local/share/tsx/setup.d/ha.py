@@ -46,7 +46,8 @@ What a plugin gives to tsx-setupd (all names are optional except NAME):
                      fields that the user changed (the page sends no other
                      field). A key that is not in fields stays as it is.
   TEXT               {"url_label", "url_placeholder", "url_required",
-                     "submit_label", "done_text"}: words of the page
+                     "submit_label", "done_text", "update_mode_hint",
+                     "controls_hint", "dark_hint"}: words of the page
   HTML               {slot: html} for the slots url_buttons, after_url, panel
                      and details of the page
   JS                 {slot: js} for the slots apply, unavailable, kiosk, payload
@@ -107,6 +108,12 @@ TEXT = {
     "url_required": "the Home Assistant URL is required",
     "submit_label": "Save and open Home Assistant",
     "done_text": "Saved. This panel will load Home Assistant now.",
+    "update_mode_hint": "Auto installs updates in the update window. Manual only shows the update in Home Assistant. "
+                        "Install in Home Assistant works in both modes.",
+    "controls_hint": "These controls act at once, like the overlay of the panel and the Home Assistant entities. "
+                     "The times and the update settings are saved in the settings of the panel.",
+    "dark_hint": "On: pages use the dark color scheme. Home Assistant then shows its dark theme when the theme of "
+                 "your profile is \"Auto\", and the page starts dark. The browser restarts when you save a change.",
 }
 
 

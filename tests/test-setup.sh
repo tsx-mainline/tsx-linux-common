@@ -957,6 +957,16 @@ HAKEYS_AFTER=$(grep -E '^(HA_LOGIN_METHOD|HA_TOKEN|MQTT_HOST|MQTT_PORT|VOICE|WAK
 [ "$HAKEYS_BEFORE" = "$HAKEYS_AFTER" ] && grep -q '^MQTT_HOST="192.0.2.7"$' "$CONF" && ok "base: the keys of the Home Assistant layer are not written or changed" || bad "base submit touched HA keys: $HAKEYS_AFTER"
 out=$(submit '{"KIOSK_URL":""}')
 [ "$(jget errors.KIOSK_URL <<<"$(body_of "$out")")" = "the page URL is required" ] && ok "base: the URL message does not name Home Assistant" || bad "base URL message: $(body_of "$out")"
+# the hints of the base system (a kiosk or console profile, no tsx-ha) name no Home Assistant
+out=$(call GET /setup); page=$(body_of "$out")
+for want in 'Manual never installs by itself: an install then needs the command tsx-autoupdate now (SSH).' \
+	'These controls act at once, like the overlay of the panel. The times' 'On: pages use the dark color scheme, and the page starts dark.'; do
+	case "$page" in *"$want"*) ok "base page has the hint: $want";; *) bad "base page lacks the hint: $want";; esac
+done
+for nowant in 'Manual only shows the update in Home Assistant' 'the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
+	case "$page" in *"$nowant"*) bad "base page names Home Assistant: $nowant";; *) ok "base page has no hint '$nowant'";; esac
+done
+case "$page" in *'@@'*) bad "base page has a slot left";; *) ok "base page: every slot is filled";; esac
 kill "$SETUPD2_PID" 2>/dev/null; wait "$SETUPD2_PID" 2>/dev/null
 PORT=$PORT_HA
 TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$RUNDIR" TSX_ZONEINFO_DIR="$T/zoneinfo" \
@@ -968,7 +978,8 @@ for _ in $(seq 1 50); do grep -q "listening on" "$T/setupd3.log" 2>/dev/null && 
 
 echo "== the page with the plugin of tsx-ha has the Home Assistant fields too =="
 out=$(call GET /setup); page=$(body_of "$out")
-for want in 'name="HA_LOGIN_METHOD"' 'name="HA_TOKEN"' 'name="VOICE"' 'name="WAKE_WORD"' 'name="MQTT_HOST"' 'name="MQTT_PASSWORD"' 'id="discover-btn"' 'Save and open Home Assistant' 'name="PANEL_NAME"' 'name="KERNEL_FLAVOR"'; do
+for want in 'name="HA_LOGIN_METHOD"' 'name="HA_TOKEN"' 'name="VOICE"' 'name="WAKE_WORD"' 'name="MQTT_HOST"' 'name="MQTT_PASSWORD"' 'id="discover-btn"' 'Save and open Home Assistant' 'name="PANEL_NAME"' 'name="KERNEL_FLAVOR"' \
+	'Manual only shows the update in Home Assistant. Install in Home Assistant works in both modes.' 'like the overlay of the panel and the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
 	case "$page" in *"$want"*) ok "ha page has $want";; *) bad "ha page lacks $want";; esac
 done
 case "$page" in *'@@'*|*'SLOT'*) bad "ha page has a slot left";; *) ok "ha page: every slot is filled";; esac

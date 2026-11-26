@@ -902,6 +902,15 @@ _TEXT_DEFAULTS = {
     "url_required": "the page URL is required",
     "submit_label": "Save",
     "done_text": "Saved. This panel will load the page now.",
+    # The hints of the base system name no Home Assistant: a panel with no
+    # tsx-ha (the kiosk or console profile) has no Home Assistant entities and
+    # no install button there. The plugin of tsx-ha gives its own words.
+    "update_mode_hint": "Auto installs updates in the update window. Manual never installs by itself: "
+                        "an install then needs the command tsx-autoupdate now (SSH).",
+    "controls_hint": "These controls act at once, like the overlay of the panel. "
+                     "The times and the update settings are saved in the settings of the panel.",
+    "dark_hint": "On: pages use the dark color scheme, and the page starts dark. "
+                 "The browser restarts when you save a change.",
 }
 # With no kiosk, the panel loads no page. These words replace the words of a
 # plugin for the save button and for the text after a save.
@@ -2019,7 +2028,7 @@ a.btn { display:inline-block; text-align:center; text-decoration:none; box-sizin
           <option value="auto">auto</option>
           <option value="manual">manual</option>
         </select>
-        <p class="hint">Auto installs updates in the update window. Manual only shows the update in Home Assistant. Install in Home Assistant works in both modes.</p>
+        <p class="hint">@@UPDATE_MODE_HINT@@</p>
       </div>
       <div class="ctl" id="ctl-auto_restart" style="display:none">
         <div class="toggle"><input type="checkbox" id="p-auto_restart"><label for="p-auto_restart" style="margin:0">Automatic restart</label></div>
@@ -2039,7 +2048,7 @@ a.btn { display:inline-block; text-align:center; text-decoration:none; box-sizin
         <div class="row" style="margin-top:8px"><input type="color" id="p-lights-color" value="#ffffff">
           <input type="range" id="p-lights-bri" min="1" max="100" step="1" style="flex:1"></div>
       </div>
-      <div class="hint">These controls act at once, like the overlay of the panel and the Home Assistant entities. The times and the update settings are saved in the settings of the panel.</div>
+      <div class="hint">@@CONTROLS_HINT@@</div>
       <div id="panel-status" class="status"></div>
     </div>
   </div>
@@ -2084,7 +2093,7 @@ a.btn { display:inline-block; text-align:center; text-decoration:none; box-sizin
         <option value="off">Off</option>
         <option value="on">On</option>
       </select>
-      <div class="hint">On: pages use the dark color scheme. Home Assistant then shows its dark theme when the theme of your profile is "Auto", and the page starts dark. The browser restarts when you save a change.</div>
+      <div class="hint">@@DARK_HINT@@</div>
       </div>
     </div>
 
@@ -2592,7 +2601,9 @@ def build_page(template, plugins, kiosk=True):
 
     out = template
     for key, name in (("@@URL_LABEL@@", "url_label"), ("@@URL_PLACEHOLDER@@", "url_placeholder"),
-                      ("@@SUBMIT_LABEL@@", "submit_label"), ("@@DONE_TEXT@@", "done_text")):
+                      ("@@SUBMIT_LABEL@@", "submit_label"), ("@@DONE_TEXT@@", "done_text"),
+                      ("@@UPDATE_MODE_HINT@@", "update_mode_hint"), ("@@CONTROLS_HINT@@", "controls_hint"),
+                      ("@@DARK_HINT@@", "dark_hint")):
         out = out.replace(key, words(name))
     for slot in ("url_buttons", "after_url", "panel", "details"):
         out = out.replace("<!--SLOT:%s-->" % slot, "".join(getattr(p, "HTML", {}).get(slot, "") for p in plugins))
