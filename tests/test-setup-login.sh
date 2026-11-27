@@ -559,6 +559,26 @@ r = req("POST", "/setup/api/panel", source=LO, host="evil.example:%d" % PORT, da
 ok(r.status == 403, "loopback POST /setup/api/panel with another Host: 403")
 r = req("GET", "/setup/api/state", host="evil.example:%d" % PORT)
 ok(r.status == 200, "a LAN request is not judged by its Host here (its own rules hold): %d" % r.status)
+for h in ("localhost.:%d" % PORT, "127.0.0.1.:%d" % PORT, "0.0.0.0:%d" % PORT):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 403 and "csrf" not in r.body and not r.cookies, "loopback with the Host %r: 403" % h)
+import socket
+def raw(data):
+    c = socket.create_connection(("127.0.0.1", PORT), 5); c.sendall(data); c.settimeout(3); out = b""
+    try:
+        while True:
+            b = c.recv(65536)
+            if not b: break
+            out += b
+    except socket.timeout:
+        pass
+    c.close(); return out.decode(errors="replace")
+r = raw(b"GET /setup/api/state HTTP/1.0\r\n\r\n")
+ok(re.match(r"HTTP/1\.[01] 403 ", r) and "csrf" not in r, "loopback with no Host header: 403")
+r = raw(("GET /setup HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\nGET /setup/api/state HTTP/1.1\r\nHost: evil.example:%d\r\n"
+         "Connection: close\r\n\r\n" % (PORT, PORT)).encode())
+ok(re.findall(r"HTTP/1\.[01] (\d{3}) ", r) in (["200"], ["200", "403"]),
+   "two requests on one connection: the second (another Host) is not served")
 
 print("== no token in a log or an answer ==")
 logs = "".join(open(T + "/" + f).read() for f in os.listdir(T) if f.endswith(".log") and f != "ha.log")
