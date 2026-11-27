@@ -5,7 +5,9 @@
 # API and its websocket API), tsx-panelctl is a fake that logs. The test
 # covers:
 #  - the HA URL: none (the pairing code only), the origin of KIOSK_URL, and
-#    HA_URL (it wins); the page is on the LAN with no pairing window
+#    HA_URL (it wins); the page is on the LAN with no pairing window; a
+#    panel without the plugin of tsx-ha (a kiosk or console profile) takes
+#    only HA_URL, never the origin of KIOSK_URL
 #  - the login: the redirect to Home Assistant (client_id = the origin of
 #    the page, redirect_uri on the same host), the return, the exchange of
 #    the code, the admin check over the websocket API, the revoke of the
@@ -21,6 +23,9 @@
 #  - the Panel section: the controls of `tsx-panelctl state`, each change,
 #    the times and the update settings through tsx-config, a panel with no
 #    update lines in the state, and the allowlist of the helper command
+#  - loopback: only the Host 127.0.0.1, localhost or [::1] with the port of
+#    the page; another name (DNS rebinding of a page in the kiosk browser) gets
+#    403 before any route, with no CSRF token and no cookie
 # No token of Home Assistant may appear in a log or an answer.
 set -uo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -59,7 +64,7 @@ print(s.getsockname()[1])
 s.close()
 "; }
 
-mkdir -p "$T/run/tsx" "$T/bin" "$T/zoneinfo" "$T/h2" "$T/h3"
+mkdir -p "$T/run/tsx" "$T/bin" "$T/zoneinfo" "$T/h2" "$T/h3" "$T/h4" "$T/noplugins"
 CONF="$T/panel.conf"
 touch "$T/zoneinfo/UTC"
 cat > "$T/bin/tsx-config" <<EOF
@@ -84,9 +89,10 @@ esac
 EOF
 chmod +x "$T/bin/"*
 
-PORT=$(free_port); PORT2=$(free_port); HAPORT=$(free_port)
+PORT=$(free_port); PORT2=$(free_port); PORT3=$(free_port); HAPORT=$(free_port)
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT" > "$T/setup.conf"
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT2" > "$T/setup2.conf"
+printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT3" > "$T/setup3.conf"
 
 start_helper() {  # LOG REQ RESP
 	PATH="$T/bin:$PATH" TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_CONF="$CONF" \
@@ -101,10 +107,11 @@ start_helper() {  # LOG REQ RESP
 }
 start_setupd() {  # LOG CONF REQ RESP [ENV...]
 	local log=$1 conf=$2 req=$3 resp=$4; shift 4
-	env "$@" TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$T/run/tsx" TSX_ZONEINFO_DIR="$T/zoneinfo" \
+	# the plugins of tsx-ha, unless the caller names another folder in ENV
+	env TSX_SETUP_PLUGIN_DIR="$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")" "$@" \
+		TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$T/run/tsx" TSX_ZONEINFO_DIR="$T/zoneinfo" \
 		TSX_SETUP_CONF="$conf" TSX_SETUP_NO_ZEROCONF=1 TSX_KIOSK_CONF="$T/kiosk.conf" TSX_SETUP_STATE_DIR="$T/state-$PORT" \
 		TSX_SETUP_HELPER_REQ="$req" TSX_SETUP_HELPER_RESP="$resp" \
-		TSX_SETUP_PLUGIN_DIR="$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")" \
 		python3 "$SETUPD" > "$log" 2>&1 &
 	PIDS="$PIDS $!"
 	for _ in $(seq 1 100); do grep -q "listening on" "$log" 2>/dev/null && return 0; sleep 0.1; done
@@ -113,6 +120,7 @@ start_setupd() {  # LOG CONF REQ RESP [ENV...]
 start_helper "$T/helper.log" "$T/run/tsx/setup-helper" "$T/run/tsx/setup-helper.resp" || { echo "FAIL: helper"; cat "$T/helper.log"; exit 1; }
 start_helper "$T/helper2.log" "$T/h2/req" "$T/h2/resp" || { echo "FAIL: helper 2"; exit 1; }
 start_helper "$T/helper3.log" "$T/h3/req" "$T/h3/resp" || { echo "FAIL: helper 3"; exit 1; }
+start_helper "$T/helper4.log" "$T/h4/req" "$T/h4/resp" || { echo "FAIL: helper 4"; exit 1; }
 python3 "$HERE/tests/fake-ha.py" "$HAPORT" "$T/ha.log" > "$T/fake-ha.out" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 50); do grep -q listening "$T/fake-ha.out" 2>/dev/null && break; sleep 0.1; done
@@ -120,12 +128,15 @@ start_setupd "$T/setupd.log" "$T/setup.conf" "$T/run/tsx/setup-helper" "$T/run/t
 	TSX_SETUP_SESSION=600 TSX_SETUP_IDLE=600 || { echo "FAIL: tsx-setupd"; cat "$T/setupd.log"; exit 1; }
 start_setupd "$T/setupd2.log" "$T/setup2.conf" "$T/h3/req" "$T/h3/resp" \
 	TSX_SETUP_SESSION=9 TSX_SETUP_IDLE=5 || { echo "FAIL: tsx-setupd 2"; cat "$T/setupd2.log"; exit 1; }
+# a panel without the plugin of tsx-ha (a kiosk or console profile)
+start_setupd "$T/setupd3.log" "$T/setup3.conf" "$T/h4/req" "$T/h4/resp" \
+	TSX_SETUP_PLUGIN_DIR="$T/noplugins" || { echo "FAIL: tsx-setupd 3"; cat "$T/setupd3.log"; exit 1; }
 
-export T PORT PORT2 HAPORT LANIP CONF
+export T PORT PORT2 PORT3 HAPORT LANIP CONF
 PATH="$T/bin:$PATH" python3 - <<'PYEOF'
 import hashlib, http.client, json, os, re, subprocess, sys, time, urllib.parse
-T, PORT, PORT2, HAPORT, LANIP, CONF = (os.environ[k] for k in ("T", "PORT", "PORT2", "HAPORT", "LANIP", "CONF"))
-PORT, PORT2, HAPORT = int(PORT), int(PORT2), int(HAPORT)
+T, PORT, PORT2, PORT3, HAPORT, LANIP, CONF = (os.environ[k] for k in ("T", "PORT", "PORT2", "PORT3", "HAPORT", "LANIP", "CONF"))
+PORT, PORT2, PORT3, HAPORT = int(PORT), int(PORT2), int(PORT3), int(HAPORT)
 N = F = 0
 def ok(cond, text):
     global N, F
@@ -190,6 +201,15 @@ def wait_state(pred, port=PORT, cookies=None, limit=15):
             return s
         time.sleep(0.5)
 
+def wait_state_lo(pred, port, limit=20):
+    """wait_state over loopback (a page that is not on the LAN answers there only)"""
+    end = time.time() + limit
+    while True:
+        s = req("GET", "/setup/api/state", port=port, source="127.0.0.1").json()
+        if pred(s) or time.time() > end:
+            return s
+        time.sleep(0.5)
+
 def listens_lan(port):
     out = subprocess.run(["sh", "-c", "ss -ltn 2>/dev/null"], capture_output=True, text=True).stdout
     return re.search(r"0\.0\.0\.0:%d\b" % port, out) is not None
@@ -234,10 +254,26 @@ ok(r.status == 200 and "Log in with Home Assistant" in r.body, "GET /setup from 
 r = req("POST", "/setup/api/pair", data={"code": "123456"})
 ok(r.status == 403, "the pairing code is refused outside the window (%d)" % r.status)
 
+print("== no plugin of tsx-ha: the origin of KIOSK_URL gives no login ==")
+s = wait_state_lo(lambda s: s.get("lan_allowed") is False, PORT3)
+ok(s.get("configured") is True and s.get("login") is False and s.get("lan_allowed") is False,
+   "configured, KIOSK_URL set, no HA_URL, no plugin: login false, the LAN not allowed: %s" % s)
+# ServerManager rebinds on its own poll (about 1 s): wait for the loopback bind
+t3 = time.time()
+while listens_lan(PORT3) and time.time() - t3 < 20:
+    time.sleep(0.5)
+ok(not listens_lan(PORT3), "the page of a panel without tsx-ha is not on the LAN (loopback only)")
+
 print("== HA_URL wins over KIOSK_URL ==")
 tcfg_set("HA_URL", "http://localhost:%d" % HAPORT)
 s = wait_state(lambda s: s.get("ha_host") == "localhost:%d" % HAPORT)
 ok(s.get("ha_host") == "localhost:%d" % HAPORT, "ha_host is the host of HA_URL: %s" % s.get("ha_host"))
+s3 = wait_state_lo(lambda s: s.get("login") is True, PORT3)
+t3 = time.time()
+while not listens_lan(PORT3) and time.time() - t3 < 20:
+    time.sleep(0.5)
+ok(s3.get("login") is True and s3.get("lan_allowed") is True and listens_lan(PORT3),
+   "no plugin of tsx-ha: an HA_URL that a person set gives the login, on the LAN: %s" % s3)
 
 print("== the login: redirect, return, code, admin check, revoke, session ==")
 r = req("GET", "/setup/login")
@@ -451,6 +487,48 @@ ok(req("GET", "/setup/api/state", port=PORT2, cookies=Y).json().get("need_pairin
 print("== the rate limit of the login ==")
 codes = [req("GET", "/setup/login").status for _ in range(22)]
 ok(429 in codes, "too many logins from one address: 429 (%s)" % codes[-3:])
+
+print("== loopback: the Host must be this server (DNS rebinding) ==")
+LO = "127.0.0.1"
+for h in ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT, "LOCALHOST:%d" % PORT):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 200 and r.json().get("csrf"), "loopback with the Host %s: 200 and the token" % h)
+for h in ("evil.example:%d" % PORT, "127.0.0.1.evil.example:%d" % PORT, "127.0.0.1:%d" % (PORT + 1), "127.0.0.1", "localhost"):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 403 and "csrf" not in r.body and not r.cookies,
+       "loopback with the Host %r: 403, no token, no cookie (%d %s)" % (h, r.status, r.cookies))
+r = req("GET", "/setup", source=LO, host="evil.example:%d" % PORT)
+ok(r.status == 403 and "<form" not in r.body, "loopback GET /setup with another Host: 403, no page")
+tok = req("GET", "/setup/api/state", source=LO).json().get("csrf") or ""
+cfg0 = open(CONF).read()
+r = req("POST", "/setup/api/submit", source=LO, host="evil.example:%d" % PORT, data={"PANEL_NAME": "REBOUND"},
+        headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
+ok(r.status == 403 and open(CONF).read() == cfg0, "loopback POST with another Host and the right token: 403, panel.conf unchanged")
+r = req("POST", "/setup/api/panel", source=LO, host="evil.example:%d" % PORT, data={"control": "screen", "on": False},
+        headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
+ok(r.status == 403, "loopback POST /setup/api/panel with another Host: 403")
+r = req("GET", "/setup/api/state", host="evil.example:%d" % PORT)
+ok(r.status == 200, "a LAN request is not judged by its Host here (its own rules hold): %d" % r.status)
+for h in ("localhost.:%d" % PORT, "127.0.0.1.:%d" % PORT, "0.0.0.0:%d" % PORT):
+    r = req("GET", "/setup/api/state", source=LO, host=h)
+    ok(r.status == 403 and "csrf" not in r.body and not r.cookies, "loopback with the Host %r: 403" % h)
+import socket
+def raw(data):
+    c = socket.create_connection(("127.0.0.1", PORT), 5); c.sendall(data); c.settimeout(3); out = b""
+    try:
+        while True:
+            b = c.recv(65536)
+            if not b: break
+            out += b
+    except socket.timeout:
+        pass
+    c.close(); return out.decode(errors="replace")
+r = raw(b"GET /setup/api/state HTTP/1.0\r\n\r\n")
+ok(re.match(r"HTTP/1\.[01] 403 ", r) and "csrf" not in r, "loopback with no Host header: 403")
+r = raw(("GET /setup HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\nGET /setup/api/state HTTP/1.1\r\nHost: evil.example:%d\r\n"
+         "Connection: close\r\n\r\n" % (PORT, PORT)).encode())
+ok(re.findall(r"HTTP/1\.[01] (\d{3}) ", r) in (["200"], ["200", "403"]),
+   "two requests on one connection: the second (another Host) is not served")
 
 print("== no token in a log or an answer ==")
 logs = "".join(open(T + "/" + f).read() for f in os.listdir(T) if f.endswith(".log") and f != "ha.log")

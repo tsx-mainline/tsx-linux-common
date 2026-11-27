@@ -977,6 +977,32 @@ d = m.SourceFileLoader("setupd", sys.argv[1]).load_module()
 print(len(d.PLUGINS), "boom" in d.PAGE)' "$SETUPD" 2>"$T/badplug.err")
 [ "$n" = "0 False" ] && grep -q 'plugin bad.py skipped' "$T/badplug.err" && ok "a plugin that fails to load is skipped, the page still builds" || bad "broken plugin: $n $(cat "$T/badplug.err")"
 
+echo "== the Home Assistant of the login (ha_url_from): the page URL counts only with the plugin of tsx-ha =="
+# KIOSK_URL only in kiosk.conf (no panel.conf value): without the plugin no URL,
+# with HA_URL that URL, with the plugin of tsx-ha the origin of the page URL
+mkdir -p "$T/hu-none"; printf 'KIOSK_URL="http://x.example:8123/lovelace/0"\n' > "$T/hu-kiosk.conf"
+haurl() {  # PLUGIN_DIR SHOWN_JSON
+	TSX_SETUP_PLUGIN_DIR="$1" TSX_SETUP_KIOSK=on TSX_KIOSK_CONF="$T/hu-kiosk.conf" TSX_SETUP_CONF="$T/setup.conf" \
+	TSX_RUN_DIR="$T/hu-run" python3 -c 'import json, sys, importlib.machinery as m
+d = m.SourceFileLoader("setupd", sys.argv[1]).load_module()
+print(d.HA_PLUGIN, d.load_conf(d.KIOSK_CONF_PATH).get("KIOSK_URL"), d.ha_url_from(json.loads(sys.argv[2])))' "$SETUPD" "$2" 2>>"$T/haurl.err"
+}
+HAPLUG=$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")
+r=$(haurl "$T/hu-none" '{}')
+[ "$r" = "False http://x.example:8123/lovelace/0 None" ] && ok "no plugin, KIOSK_URL only in kiosk.conf: no Home Assistant URL" || bad "no plugin, kiosk.conf only: $r $(cat "$T/haurl.err")"
+r=$(haurl "$T/hu-none" '{"KIOSK_URL": "http://y.example/page"}')
+[ "$r" = "False http://x.example:8123/lovelace/0 None" ] && ok "no plugin, KIOSK_URL in panel.conf: no Home Assistant URL" || bad "no plugin, panel.conf KIOSK_URL: $r"
+r=$(haurl "$T/hu-none" '{"HA_URL": "https://ha.example.org:8443/x"}')
+[ "$r" = "False http://x.example:8123/lovelace/0 https://ha.example.org:8443" ] && ok "no plugin: an HA_URL gives its origin" || bad "no plugin, HA_URL: $r"
+# another plugin (the layout plugin of tsx-panel-app) is not the Home Assistant layer
+mkdir -p "$T/hu-layout"; cp "$(P usr/local/share/tsx/setup.d/panel_layout.py)" "$T/hu-layout/"
+r=$(haurl "$T/hu-layout" '{"KIOSK_URL": "http://y.example/page"}')
+[ "$r" = "False http://x.example:8123/lovelace/0 None" ] && ok "only the layout plugin: no Home Assistant URL from the page URL" || bad "layout plugin only: $r $(cat "$T/haurl.err")"
+r=$(haurl "$HAPLUG" '{}')
+[ "$r" = "True http://x.example:8123/lovelace/0 http://x.example:8123" ] && ok "the plugin of tsx-ha: the origin of the page URL of kiosk.conf" || bad "ha plugin, kiosk.conf: $r $(cat "$T/haurl.err")"
+r=$(haurl "$HAPLUG" '{"KIOSK_URL": "http://y.example/page"}')
+[ "$r" = "True http://x.example:8123/lovelace/0 http://y.example" ] && ok "the plugin of tsx-ha: panel.conf KIOSK_URL wins over kiosk.conf" || bad "ha plugin, panel.conf: $r"
+
 echo "== $N ok, $F failed =="
 [ "$F" = 0 ] && echo PASS test-setup || echo FAIL test-setup
 exit "$F"

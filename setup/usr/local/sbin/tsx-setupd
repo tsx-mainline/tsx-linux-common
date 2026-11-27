@@ -16,8 +16,9 @@ of tsx-linux-common):
   * From a laptop or phone on the LAN (http://<panel-ip>:PORT/setup), with
     one of two logins:
       - "Log in with Home Assistant" (login_available() below): when the
-        panel knows the URL of its Home Assistant (panel.conf HA_URL, else
-        the origin of KIOSK_URL), the page is always on. A visitor logs in
+        panel knows the URL of its Home Assistant (panel.conf HA_URL, else,
+        with the plugin of tsx-ha only, the origin of KIOSK_URL), the page
+        is always on. A visitor logs in
         at that Home Assistant (its OAuth / IndieAuth flow, client_id = the
         origin of this page). tsx-setupd exchanges the code for tokens, asks
         the websocket API of Home Assistant if the user is an
@@ -448,9 +449,15 @@ def ha_url_from(shown):
     """The URL of the Home Assistant of this panel, for the login: HA_URL of
     panel.conf, else the origin of the page URL of the kiosk (KIOSK_URL of
     panel.conf, else of /etc/kiosk.conf). None when the panel has neither.
-    Only the origin counts ("https://ha.example.org:8123")."""
-    for v in (shown.get("HA_URL"), shown.get("KIOSK_URL"),
-              load_conf(KIOSK_CONF_PATH).get("KIOSK_URL") if kiosk_enabled() else None):
+    Only the origin counts ("https://ha.example.org:8123").
+    The page URL counts only with the plugin of tsx-ha (NAME "ha"): a panel
+    without the Home Assistant layer (the kiosk or console profile) can show
+    any page, and the server of that page must not get a login to this page.
+    There, only an HA_URL that a person set gives the login."""
+    vals = [shown.get("HA_URL")]
+    if HA_PLUGIN:
+        vals += [shown.get("KIOSK_URL"), load_conf(KIOSK_CONF_PATH).get("KIOSK_URL") if kiosk_enabled() else None]
+    for v in vals:
         url = setup_ha_login.normalize_ha_url(v) if v and v.strip() else None
         if url:
             return url
@@ -830,7 +837,13 @@ def load_plugins(path=None):
     return plugins
 
 
+# False until the plugins are loaded: a plugin whose init asks for the login
+# (ctx.login_available) gets the rule of a panel without tsx-ha, never an error
+HA_PLUGIN = False
 PLUGINS = load_plugins()
+# the plugin of tsx-ha is loaded (the Home Assistant layer): the origin of the
+# page URL may be the Home Assistant of the login (ha_url_from)
+HA_PLUGIN = any(getattr(p, "NAME", None) == "ha" for p in PLUGINS)
 SIMPLE_KEYS = BASE_SIMPLE_KEYS + [k for p in PLUGINS for k in getattr(p, "SIMPLE_KEYS", [])]
 CLEARABLE_BLANK = set(BASE_CLEARABLE_BLANK).union(*[set(getattr(p, "CLEARABLE_BLANK", ())) for p in PLUGINS])
 STATE_KEYS = set(BASE_STATE_KEYS).union(*[set(getattr(p, "STATE_KEYS", getattr(p, "SIMPLE_KEYS", ()))) for p in PLUGINS])
@@ -1271,6 +1284,29 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_address[0]
         return ip in ("127.0.0.1", "::1") or ip.startswith("127.")
 
+    def _loopback_host_ok(self):
+        """A loopback request must name this server in its Host header:
+        127.0.0.1, localhost or [::1] with the port of the page (no port only
+        when the port is 80). Loopback needs no login, so a page that the
+        kiosk browser loads from another name that resolves to 127.0.0.1
+        later (DNS rebinding) would be same-origin with its own name and
+        could read the CSRF token of loopback and save settings. Such a
+        request is refused before any route."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        names = ("127.0.0.1", "localhost", "[::1]")
+        if host in ["%s:%d" % (n, PORT) for n in names]:
+            return True
+        return PORT == 80 and host in names
+
+    def _refuse_loopback_host(self):
+        """The answer to a loopback request with another Host: 403, no route,
+        no token, no cookie."""
+        sys.stderr.write("tsx-setupd: a loopback request with the Host %r is refused\n"
+                         % (self.headers.get("Host") or "")[:100])
+        # _send, not _send_json: no tsxcsrf cookie for that name
+        self._send(403, "application/json", json.dumps({
+            "error": "a local request must use the address 127.0.0.1, localhost or [::1] with the port of this page"}).encode())
+
     def _cookie_value(self, name):
         cookie = self.headers.get("Cookie", "") or ""
         for part in cookie.split(";"):
@@ -1399,6 +1435,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes ----
     def do_GET(self):
         self.__dict__.pop("_sess_cache", None)   # one session lookup per request
+        if self._loopback() and not self._loopback_host_ok():
+            self._refuse_loopback_host()
+            return
         parts = urllib.parse.urlsplit(self.path)
         path = parts.path
         if path in ("/setup", "/setup/"):
@@ -1434,6 +1473,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.__dict__.pop("_sess_cache", None)
+        if self._loopback() and not self._loopback_host_ok():
+            self._refuse_loopback_host()
+            return
         path = urllib.parse.urlsplit(self.path).path
         routes = {}
         for p in PLUGINS:
