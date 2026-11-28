@@ -83,6 +83,12 @@ The FIFOs are `/run/tsx/setup-helper` and `/run/tsx/setup-helper.resp`, group `t
 | `/run/tsx/update.state` | root | 644 | The update state for the panel app and `tsx-panelctl`: the versions, the summary, "restart required", the mode. |
 | `/var/lib/sendspin/` | `tsx-sendspin` | 755 | The state of the Sendspin player. |
 
+## The DevTools port of the kiosk browser
+
+With `KIOSK_DEVTOOLS=1` (the default), `kiosk-session` starts Chromium with `--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1`. The port listens on the loopback only. The LAN reaches it only through `ssh -L 9222:127.0.0.1:9222 root@panel`. The DevTools protocol has no login, so every local process can control the browser through it. The kiosk does not give `--remote-allow-origins`. Without that flag, Chromium refuses each DevTools WebSocket that has an `Origin` header (403). A web page always sends an `Origin` header, so no page can control the browser, also a page in the kiosk itself. Chromium also refuses an HTTP or WebSocket request whose `Host` is not an IP address or `localhost`, which stops DNS rebinding.
+
+The local clients send no `Origin` header, so they work: `tsx-buttons` (home, navigate), `tsx-kiosk-page` (the overlay "Reload page"), `tsx-kiosk-reveal` (the splash handoff), the voice shim and `tsx-esphome` (the kiosk URL entity, "Reload page"), `tsx-bench`, and `chrome://inspect` of a desktop Chrome through the tunnel. Do not add `--remote-allow-origins=*`. If a client must send an `Origin`, add that one origin to `KIOSK_EXTRA_FLAGS` (keep the default flags of that line), for example `--remote-allow-origins=http://localhost:9222`.
+
 ## Services that stay root
 
 | Service | Why it needs root |

@@ -12,7 +12,9 @@ tsx-bench-core sends:
                      the URL of the last navigation
 The file LOGFILE gets one line per command: the method and the first 60
 characters of the URL. The server splits the first answer in two frames and
-sends a ping, so the tests cover fragments and pings.
+sends a ping, so the tests cover fragments and pings. As Chromium without
+--remote-allow-origins (kiosk-session gives none), a WebSocket with an Origin
+header gets 403 and the line "refused origin ORIGIN" in LOGFILE.
 """
 import base64
 import hashlib
@@ -85,6 +87,11 @@ def handle(c):
                  "webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/page/B2" % port},
             ], indent=2).encode()
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            return
+        origin = [l.split(":", 1)[1].strip() for l in req.decode().split("\r\n")[1:] if l.lower().startswith("origin:")]
+        if origin:
+            log("refused origin " + origin[0])
+            c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
         key = [l.split(":", 1)[1].strip() for l in req.decode().split("\r\n") if l.lower().startswith("sec-websocket-key")][0]
         acc = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
