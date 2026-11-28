@@ -2,7 +2,9 @@
 """Fake Chromium DevTools endpoint for tests/test-esphome.sh: the
 /json HTTP list tsx_panel.backend.PanelBackend polls for the current tab, and
 a websocket that answers any DevTools command with an empty result (enough
-to exercise Page.navigate / Page.reload without a real Chromium)."""
+to exercise Page.navigate / Page.reload without a real Chromium). As
+Chromium without --remote-allow-origins (kiosk-session gives none), the
+websocket refuses a request with an Origin header (403)."""
 import asyncio
 import json
 import sys
@@ -46,7 +48,7 @@ def run_http():
 
 def run_ws():
     async def main():
-        async with websockets.serve(ws_handler, "127.0.0.1", ws_port):
+        async with websockets.serve(ws_handler, "127.0.0.1", ws_port, origins=[None]):
             await asyncio.Future()
 
     asyncio.run(main())

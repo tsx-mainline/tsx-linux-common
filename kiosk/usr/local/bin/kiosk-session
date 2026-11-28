@@ -383,7 +383,13 @@ mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 # background) cost ~50 % CPU in software. prefers-reduced-motion makes HA
 # drop them (measured: 47 % -> 3 % CPU on the login page).
 [ "${KIOSK_REDUCED_MOTION:-1}" = 1 ] && set -- "$@" --force-prefers-reduced-motion
-[ "$KIOSK_DEVTOOLS" = 1 ] && set -- "$@" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 '--remote-allow-origins=*'
+# DevTools on 127.0.0.1:9222 only, and no --remote-allow-origins: Chromium
+# then refuses every DevTools WebSocket that carries an Origin header, so a
+# web page (also one shown in the kiosk) cannot open it. The local tools
+# (tsx-buttons, tsx-kiosk-page, tsx-kiosk-reveal, the voice shim, tsx-bench)
+# and chrome://inspect through ssh -L send no Origin and keep working
+# (docs/security.md). A tool that sends one needs KIOSK_EXTRA_FLAGS.
+[ "$KIOSK_DEVTOOLS" = 1 ] && set -- "$@" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1
 if [ "$KIOSK_OSK" = squeekboard ]; then
 	# text-input-v3: Chromium tells the compositor when an editable field has
 	# focus. Sway passes that to squeekboard (input-method-v2), and squeekboard shows.

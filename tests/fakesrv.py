@@ -3,7 +3,9 @@
 test-buttons.sh. Usage: fakesrv.py HA_PORT CDP_PORT LOGDIR
 HA:  every POST is appended to LOGDIR/ha.log as "PATH|AUTH|BODY".
 CDP: GET /json/list returns one page target; the websocket accepts one text
-     frame, logs it to LOGDIR/cdp.log and answers {"id":1,...}."""
+     frame, logs it to LOGDIR/cdp.log and answers {"id":1,...}. As Chromium
+     without --remote-allow-origins (kiosk-session gives none), a websocket
+     with an Origin header gets 403 and a line in LOGDIR/cdp-refused.log."""
 import base64, hashlib, json, os, socket, struct, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +19,13 @@ class HA(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Type', 'application/json')
         self.end_headers(); self.wfile.write(b'[]')
     def log_message(self, *a): pass
+
+def origin_of(head):
+    """The Origin header of a request head, or None."""
+    for l in head.split('\r\n')[1:]:
+        if l.lower().startswith('origin:'):
+            return l.split(':', 1)[1].strip()
+    return None
 
 def cdp_conn(c):
     data = b''
@@ -35,6 +44,9 @@ def cdp_conn(c):
              "webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/page/P1" % cdp_port}], indent=3)
         c.sendall(('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s'
                    % (len(body), body)).encode()); c.close(); return
+    if line.startswith('GET /devtools/page/') and origin_of(head) is not None:
+        with open(os.path.join(logdir, 'cdp-refused.log'), 'a') as f: f.write(origin_of(head) + '\n')
+        c.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); c.close(); return
     if line.startswith('GET /devtools/page/P1'):
         key = [l.split(':', 1)[1].strip() for l in head.split('\r\n') if l.lower().startswith('sec-websocket-key')][0]
         acc = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
