@@ -504,9 +504,15 @@ cfg0 = open(CONF).read()
 r = req("POST", "/setup/api/submit", source=LO, host="evil.example:%d" % PORT, data={"PANEL_NAME": "REBOUND"},
         headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
 ok(r.status == 403 and open(CONF).read() == cfg0, "loopback POST with another Host and the right token: 403, panel.conf unchanged")
-r = req("POST", "/setup/api/panel", source=LO, host="evil.example:%d" % PORT, data={"control": "screen", "on": False},
+n0 = open(T + "/panelctl.log").read().count("send")
+r = req("POST", "/setup/api/panel", source=LO, host="evil.example:%d" % PORT, data={"control": "screen", "value": False},
         headers={"Origin": "http://evil.example:%d" % PORT, "X-TSX-CSRF": tok})
-ok(r.status == 403, "loopback POST /setup/api/panel with another Host: 403")
+time.sleep(1)
+ok(r.status == 403 and open(T + "/panelctl.log").read().count("send") == n0,
+   "loopback POST /setup/api/panel with another Host: 403, nothing reached tsx-panelctl")
+r = req("POST", "/setup/api/panel", source=LO, data={"control": "screen", "value": False}, headers={"X-TSX-CSRF": tok})
+ok(r.status == 200 and open(T + "/panelctl.log").read().count("send") == n0 + 1,
+   "the same POST with the Host 127.0.0.1:PORT reaches tsx-panelctl (the control of the check above)")
 r = req("GET", "/setup/api/state", host="evil.example:%d" % PORT)
 ok(r.status == 200, "a LAN request is not judged by its Host here (its own rules hold): %d" % r.status)
 for h in ("localhost.:%d" % PORT, "127.0.0.1.:%d" % PORT, "0.0.0.0:%d" % PORT):
