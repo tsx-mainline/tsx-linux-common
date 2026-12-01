@@ -13,6 +13,8 @@ The page is always on the LAN when the panel knows the URL of its Home Assistant
 
 `TSX_SETUP_LAN=off` in `/etc/tsx/setup.conf` keeps the page off the LAN, also for the login. `TSX_SETUP_HA_LOGIN=off` turns off the login with Home Assistant and keeps the pairing code.
 
+A loopback request must name the server in its `Host` header: `127.0.0.1`, `localhost` or `[::1]` with the port of the page (no port only when the port is 80). The kiosk opens `http://127.0.0.1:PORT/setup`. Any other name gets 403 before any route, with no CSRF token and no cookie. Loopback needs no login, so a page in the kiosk browser whose name resolves to `127.0.0.1` later (DNS rebinding) must not be able to read the token of loopback and save settings. An SSH tunnel to the page must keep the port: `ssh -L PORT:127.0.0.1:PORT root@panel`, then `http://localhost:PORT/setup`. The host name of the panel is not accepted over loopback.
+
 ## Log in with Home Assistant
 
 The panel uses the login of its own Home Assistant. An administrator of that Home Assistant opens the page of any panel with no code.
@@ -32,7 +34,11 @@ The panel uses the first of these values:
 2. The origin of `KIOSK_URL` of `panel.conf`.
 3. The origin of `KIOSK_URL` of `/etc/kiosk.conf` (the image default of a kiosk panel).
 
-A kiosk panel that shows Home Assistant needs no `HA_URL`. A panel with the native panel app has no `KIOSK_URL`. Set `HA_URL` on it once: on the setup page with the pairing code, or over ssh with `tsx-config set HA_URL URL` and `tsx-config apply`. An install that writes `panel.conf` can set it too. After that, the panel needs no code again.
+Items 2 and 3 count only on a panel with the package tsx-ha (its setup plugin). A panel without the Home Assistant
+layer (a kiosk or console profile) can show any page, and the server of that page must not get a login to the setup
+page. On such a panel only `HA_URL` gives the login: set it with `tsx-config set HA_URL URL` and `tsx-config apply`.
+
+A kiosk panel with tsx-ha that shows Home Assistant needs no `HA_URL`. A panel with the native panel app has no `KIOSK_URL`. Set `HA_URL` on it once: on the setup page with the pairing code, or over ssh with `tsx-config set HA_URL URL` and `tsx-config apply`. An install that writes `panel.conf` can set it too. After that, the panel needs no code again.
 
 Only a person who can already change the panel sets `HA_URL` or `KIOSK_URL`. The panel never takes the URL from the network (for example from mDNS discovery). A false Home Assistant on the LAN could otherwise give a login to the page.
 
