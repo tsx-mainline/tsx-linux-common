@@ -21,6 +21,7 @@ depend() {
 
 start_pre() {
 	checkpath -d -m 0755 /run/tsx
+	checkpath -d -m 0755 /var/lib/tsx
 	checkpath -d -m 0755 /var/lib/tsx/autoupdate
 }
 
