@@ -629,6 +629,47 @@ Without a value in the environment, the value of the YAML stays.
 
 Without a valid key file, the program uses a random key. Then no client can connect, and the log tells why. The program never runs the API with no encryption. The YAML must give `api: encryption: key:`, but only as a placeholder: it makes ESPHome build the encrypted API with no plaintext fallback. `tsx_runtime` replaces the placeholder before the API starts.
 
+## mDNS announcement
+
+The host build of ESPHome has no mDNS. The `mdns` component of ESPHome 2026.11.1 has a host file, but it builds the records and then does nothing. A panel that does not announce itself cannot follow a new address: its entry in Home Assistant holds a fixed host, and the entry stays unavailable after a DHCP change.
+
+A board can turn on an announcement with `PANEL_APP_MDNS=yes` in `/etc/tsx/panel-app-board.conf`. Without the setting (`no`, the default) the service announces nothing. The service then makes `avahi-daemon` announce the API:
+
+1. After the start, the service runs `tsx-panel-app-run --mdns-add`. It writes `/etc/avahi/services/tsx-panel-app.service`.
+2. `avahi-daemon` reads the file at once and announces `_esphomelib._tcp` on port 6053 (`PANEL_APP_API_PORT`).
+3. After the stop, the service runs `tsx-panel-app-run --mdns-remove`. It deletes the file, and the announcement ends.
+
+The service name is the device name. The TXT records are those that an ESPHome device sends:
+
+| Record | Value |
+|---|---|
+| `mac` | The device MAC in 12 lowercase hex digits with no colons, for example `02107f8ce8cd`. This is the unique id of the entry in Home Assistant (`02:10:7f:8c:e8:cd`). |
+| `friendly_name` | `FRIENDLY_NAME` |
+| `network` | `ethernet` |
+| `board` | `host` |
+| `api_encryption` | `Noise_NNpsk0_25519_ChaChaPoly_SHA256` when `/run/tsx/esphome.key` has a key at the start. Otherwise `api_encryption_supported` with the same value. |
+
+The records have no `version`, `platform` or `project_name`. Home Assistant needs only `mac`. The file has no key.
+
+Home Assistant matches the discovered device with the entry that has the same MAC. If the host of the entry is another address and the device is not connected, Home Assistant connects to the new address with the stored key. It checks that the device reports the same MAC and writes the new host to the entry. So the entry follows the panel after each DHCP change. If the entry is connected, Home Assistant keeps it. `avahi-daemon` announces the new address by itself when the address of the interface changes.
+
+Choice of the method. Three ways were possible:
+
+| Way | Result |
+|---|---|
+| The `mdns` component of ESPHome | Does nothing on the host platform. Not usable. |
+| A small announcer of our own | A new always-on process. It must handle address changes, conflicts and goodbye packets. |
+| `avahi-daemon` with a service file | Used. The daemon is a package of Alpine that `tsx-sendspin` also uses. It follows address changes. The service only writes and deletes one small file. |
+
+Limits:
+
+- Multicast does not cross VLANs. The panel and Home Assistant must be on one network, or an mDNS reflector (for example the mDNS option of the router or `avahi-daemon` with `enable-reflector=yes`) must connect the two networks.
+- The board package depends on `avahi`. The service starts `avahi-daemon` when it is not running.
+- Do not set `PANEL_APP_MDNS=yes` on a board whose program announces itself, for example the boards that run `tsx-esphome`. Two announcements of one device would conflict.
+- The record `api_encryption` follows the key file at the start of the service. After a change from no key to a key, restart the service.
+
+To check the announcement from a Linux host on the same network, run `avahi-browse -rt _esphomelib._tcp`.
+
 ## Service
 
 The service `tsx-panel-app` runs `tsx-panel-app-run`, which starts the program. The script reads three files. A later file wins:
@@ -636,7 +677,7 @@ The service `tsx-panel-app` runs `tsx-panel-app-run`, which starts the program. 
 | File | Package | Contents |
 |---|---|---|
 | `/etc/tsx/panel-app.conf` | the panel app | The defaults: the program, the folder of the ESPHome preferences (`/var/lib/tsx/panel-app`), the network interface of the MAC (`eth0`). |
-| `/etc/tsx/panel-app-board.conf` | the board | `PANEL_APP_ENV` (the environment of the program, for example the SDL video driver), `PANEL_APP_DIRS` (folders that the script makes with mode 700), `PANEL_APP_DEVICES` (device files that the script waits for, at most `PANEL_APP_WAIT` seconds). |
+| `/etc/tsx/panel-app-board.conf` | the board | `PANEL_APP_ENV` (the environment of the program, for example the SDL video driver), `PANEL_APP_DIRS` (folders that the script makes with mode 700), `PANEL_APP_DEVICES` (device files that the script waits for, at most `PANEL_APP_WAIT` seconds), `PANEL_APP_MDNS` (see "mDNS announcement"). |
 | `/var/lib/tsx/panel-app.conf` | none (the panel) | `NAME`, `FRIENDLY_NAME` and `MAC` of this panel. |
 
 At the first start, the script finds the identity and writes it to `/var/lib/tsx/panel-app.conf`:

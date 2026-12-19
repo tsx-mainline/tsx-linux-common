@@ -12,6 +12,10 @@
 #   tsx-panel-app-run            run the program (exec)
 #   tsx-panel-app-run --print    print the identity and the environment, run nothing
 #   tsx-panel-app-run --user     print the user that runs the program
+#   tsx-panel-app-run --mdns-wanted  exit 0 when PANEL_APP_MDNS=yes
+#   tsx-panel-app-run --mdns-add     (root, the service runs it after the start)
+#                                write the avahi service file of the API
+#   tsx-panel-app-run --mdns-remove  (root, after the stop) remove that file
 #   tsx-panel-app-run --prepare  (root, the service runs it before the start)
 #                                save the identity, make the folders of the
 #                                program and give them, the sysfs files of
@@ -36,7 +40,15 @@
 # to the LEDs of PANEL_APP_LEDS (the board names them). The program gets
 # TSX_PANEL_APP_SOUND_CARD (TSX_SOUND_CARD of board.sh) for its volume.
 #
-# Test hooks: TSX_PANEL_APP_CONF, TSX_PANEL_APP_BOARD_CONF,
+# mDNS (PANEL_APP_MDNS=yes, a board sets it): the host build of ESPHome has no
+# mDNS of its own. --mdns-add writes /etc/avahi/services/tsx-panel-app.service,
+# which makes avahi-daemon announce _esphomelib._tcp on port 6053 with the
+# TXT records of an ESPHome device (mac, friendly_name, network, board,
+# api_encryption). Home Assistant then finds the panel by its MAC and follows
+# a new address by itself.
+#
+# Test hooks: TSX_AVAHI_SERVICES (/etc/avahi/services), TSX_ESPHOME_KEY
+# (/run/tsx/esphome.key), TSX_PANEL_APP_CONF, TSX_PANEL_APP_BOARD_CONF,
 # TSX_PANEL_APP_STATE_CONF, TSX_SYS_NET (default /sys/class/net),
 # TSX_HOSTNAME (default: the host name), TSX_RUN_DIR (/run/tsx),
 # TSX_IDLED_STATE (/run/tsx-idled.state), TSX_SYS_CPUFREQ
@@ -63,6 +75,8 @@ PANEL_APP_ENV=
 PANEL_APP_DIRS=
 PANEL_APP_USER=
 PANEL_APP_LEDS=
+PANEL_APP_MDNS=no
+PANEL_APP_API_PORT=6053
 NAME= FRIENDLY_NAME= MAC=
 for f in "$CONF" "$BOARD_CONF"; do
 	if [ -r "$f" ]; then . "$f"; fi
@@ -105,6 +119,46 @@ if [ "${1:-}" = --user ]; then
 	exit 0
 fi
 
+AVAHI_DIR=${TSX_AVAHI_SERVICES:-/etc/avahi/services}
+AVAHI_FILE=$AVAHI_DIR/tsx-panel-app.service
+ESPHOME_KEY=${TSX_ESPHOME_KEY:-$RUN/esphome.key}
+
+mdns_wanted() { case "$PANEL_APP_MDNS" in yes|on|1|true) return 0;; esac; return 1; }
+
+# xml_escape TEXT: TEXT for an XML element
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# mdns_xml: the avahi service file of this panel (stdout). The TXT records
+# are those of an ESPHome device (esphome/components/mdns). mac is the MAC
+# in 12 lowercase hex digits: the unique id of the device in Home Assistant.
+mdns_xml() {
+	m=$(printf '%s' "$MAC" | tr -d ':' | tr 'A-F' 'a-f')
+	enc=api_encryption_supported
+	[ -s "$ESPHOME_KEY" ] && enc=api_encryption
+	cat <<EOX
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Written by tsx-panel-app-run. Do not edit. -->
+<service-group>
+  <name replace-wildcards="no">$(xml_escape "$NAME")</name>
+  <service>
+    <type>_esphomelib._tcp</type>
+    <port>$PANEL_APP_API_PORT</port>
+    <txt-record>friendly_name=$(xml_escape "$FRIENDLY_NAME")</txt-record>
+    <txt-record>mac=$m</txt-record>
+    <txt-record>network=ethernet</txt-record>
+    <txt-record>board=host</txt-record>
+    <txt-record>$enc=Noise_NNpsk0_25519_ChaChaPoly_SHA256</txt-record>
+  </service>
+</service-group>
+EOX
+}
+
+case "${1:-}" in
+--mdns-wanted) mdns_wanted; exit $?;;
+--mdns-remove) rm -f "$AVAHI_FILE"; exit 0;;
+esac
+
 host=${TSX_HOSTNAME:-$(hostname 2>/dev/null)}
 new=
 if ! valid_name "$NAME"; then
@@ -136,6 +190,16 @@ if [ -n "$new" ] && [ -n "$MAC" ] && [ "${1:-}" != --print ] && [ -w "$(dirname 
 		echo "# The identity of the panel app in Home Assistant (tsx-panel-app-run wrote it at the first start)."
 		printf 'NAME="%s"\nFRIENDLY_NAME="%s"\nMAC="%s"\n' "$NAME" "$(printf '%s' "$FRIENDLY_NAME" | tr -d '"\\$`')" "$MAC"
 	} > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATE_CONF" && log "identity saved in $STATE_CONF"
+fi
+
+if [ "${1:-}" = --mdns-add ]; then
+	mdns_wanted || { rm -f "$AVAHI_FILE"; exit 0; }
+	[ -n "$MAC" ] || { log "no MAC: no mDNS announcement"; exit 0; }
+	case "$PANEL_APP_API_PORT" in ''|*[!0-9]*) log "PANEL_APP_API_PORT '$PANEL_APP_API_PORT' is not a number"; exit 1;; esac
+	mkdir -p "$AVAHI_DIR" && tmp="$AVAHI_FILE.tmp.$$" && mdns_xml > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$AVAHI_FILE" \
+		|| { rm -f "$AVAHI_FILE.tmp.$$"; log "cannot write $AVAHI_FILE"; exit 1; }
+	log "mDNS: announcing _esphomelib._tcp for $NAME (port $PANEL_APP_API_PORT)"
+	exit 0
 fi
 
 # own PATH USER MODE: make the folder PATH (no link) and give it to USER
@@ -230,6 +294,7 @@ if [ "${1:-}" = --print ]; then
 	echo "BIN=$PANEL_APP_BIN"
 	echo "ENV=$PANEL_APP_ENV"
 	echo "USER=$(run_user)"
+	echo "MDNS=$PANEL_APP_MDNS"
 	exit 0
 fi
 

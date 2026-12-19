@@ -8,6 +8,8 @@
 #  - the values of the file of the panel win; a bad name falls back
 #  - the board file sets the environment and the device files
 #  - the script runs the program with that environment
+#  - the mDNS announcement (PANEL_APP_MDNS): opt-in, the avahi service file
+#    with the TXT records of an ESPHome device, and its removal
 # It runs under busybox or dash sh and needs no compiler.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -126,6 +128,44 @@ if [ "$(id -u)" != 0 ]; then
 	grep -qx "TSX_PANEL_APP_PANELCTL=$T/rt/tsx/panelctl" "$T/out8" && ok "TSX_PANEL_APP_PANELCTL (not root)" || bad "panelctl: $(cat "$T/out8")"
 fi
 grep -qx "TSX_PANEL_APP_SOUND_CARD=FakeCard" "$T/out8" && ok "TSX_PANEL_APP_SOUND_CARD from board.sh" || bad "sound card: $(cat "$T/out8")"
+
+echo "== mDNS announcement (PANEL_APP_MDNS) =="
+AV=$T/avahi; KEY=$T/esphome.key
+export TSX_AVAHI_SERVICES="$AV" TSX_ESPHOME_KEY="$KEY"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"
+printf 'NAME="my-panel"\nFRIENDLY_NAME="My <Panel> & Co"\nMAC="02:10:7F:8C:E8:CD"\n' > "$T/state/panel-app.conf"
+mdns() { TSX_HOSTNAME=h sh "$RUNNER" "$@"; }
+mdns --mdns-wanted && bad "default: mDNS wanted" || ok "off by default: --mdns-wanted fails"
+mdns --mdns-add > "$T/m0.out" 2>&1; [ ! -e "$AV/tsx-panel-app.service" ] && ok "off: --mdns-add writes no file" || bad "off: file written"
+echo 'PANEL_APP_MDNS=yes' >> "$T/panel-app.conf"
+mdns --mdns-wanted && ok "PANEL_APP_MDNS=yes: wanted" || bad "yes: not wanted"
+mdns --print | grep -qx 'MDNS=yes' && ok "--print shows MDNS" || bad "--print MDNS"
+mdns --mdns-add > "$T/m1.out" 2>&1 || bad "--mdns-add failed: $(cat "$T/m1.out")"
+SVC=$AV/tsx-panel-app.service
+[ -f "$SVC" ] && [ "$(stat -c %a "$SVC")" = 644 ] && ok "service file written, mode 644" || bad "service file: $(ls -l "$AV" 2>&1)"
+grep -q '<type>_esphomelib._tcp</type>' "$SVC" && grep -q '<port>6053</port>' "$SVC" && ok "type and port" || bad "type/port: $(cat "$SVC")"
+grep -q '<name replace-wildcards="no">my-panel</name>' "$SVC" && ok "instance name is the device name" || bad "name"
+grep -q '<txt-record>mac=02107f8ce8cd</txt-record>' "$SVC" && ok "mac: 12 lowercase hex digits, no colons" || bad "mac: $(grep mac= "$SVC")"
+grep -q '<txt-record>friendly_name=My &lt;Panel&gt; &amp; Co</txt-record>' "$SVC" && ok "friendly_name is XML-escaped" || bad "friendly_name: $(grep friendly "$SVC")"
+grep -q '<txt-record>network=ethernet</txt-record>' "$SVC" && grep -q '<txt-record>board=host</txt-record>' "$SVC" && ok "network and board" || bad "network/board"
+grep -q 'api_encryption_supported=' "$SVC" && ! grep -q '<txt-record>api_encryption=' "$SVC" && ok "no key file: api_encryption_supported" || bad "no key: $(grep encryption "$SVC")"
+echo secretkey > "$KEY"
+mdns --mdns-add > /dev/null 2>&1
+grep -q '<txt-record>api_encryption=Noise_NNpsk0_25519_ChaChaPoly_SHA256</txt-record>' "$SVC" && ok "key file: api_encryption" || bad "key: $(grep encryption "$SVC")"
+! grep -q secretkey "$SVC" && ok "the key is not in the file" || bad "key leaked"
+if command -v xmllint >/dev/null 2>&1; then xmllint --noout "$SVC" 2>/dev/null && ok "the file is well-formed XML" || bad "xmllint"; fi
+echo 'PANEL_APP_API_PORT=6054' >> "$T/panel-app.conf"
+mdns --mdns-add > /dev/null 2>&1; grep -q '<port>6054</port>' "$SVC" && ok "PANEL_APP_API_PORT" || bad "port 6054"
+echo 'PANEL_APP_API_PORT=x' >> "$T/panel-app.conf"
+mdns --mdns-add > "$T/m2.out" 2>&1 && bad "bad port accepted" || ok "a bad port is refused"
+mdns --mdns-remove; [ ! -e "$SVC" ] && ok "--mdns-remove deletes the file" || bad "remove"
+mdns --mdns-remove && ok "--mdns-remove twice is fine" || bad "remove twice"
+sed -i '/^PANEL_APP_API_PORT=/d' "$T/panel-app.conf"
+rm -rf "$T/net/eth9" "$T/state/panel-app.conf"
+mdns --mdns-add > "$T/m3.out" 2>&1; [ ! -e "$SVC" ] && grep -q 'no MAC' "$T/m3.out" && ok "no MAC: no announcement" || bad "no MAC: $(cat "$T/m3.out")"
+printf 'PANEL_APP_MDNS=yes\n' > "$T/board.conf"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"
+mdns --mdns-wanted && ok "the board file can turn it on" || bad "board file opt-in"
 
 echo "== $N passed, $F failed"
 [ "$F" = 0 ]

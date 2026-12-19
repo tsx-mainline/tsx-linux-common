@@ -7,6 +7,9 @@
 # The program runs as the user tsx-panel-app when that user exists (the
 # package makes it) and the program can (docs/security.md). Before the start,
 # "tsx-panel-app-run --prepare" (root) gives that user its folders and files.
+# With PANEL_APP_MDNS=yes (a board sets it), the service also makes
+# avahi-daemon announce the API over mDNS: --mdns-add writes the avahi
+# service file after the start, --mdns-remove deletes it after the stop.
 description="TSX panel app (Home Assistant cards on the panel screen)"
 supervisor=supervise-daemon
 command=/usr/local/sbin/tsx-panel-app-run
@@ -17,6 +20,7 @@ error_log=/var/log/tsx-panel-app.log
 depend() {
 	need localmount
 	after tsx-data tsx-config tsx-setup tsx-hostname
+	use avahi-daemon
 }
 start_pre() {
 	u=$("$command" --user) || u=root
@@ -26,4 +30,17 @@ start_pre() {
 	if [ "$u" = root ]; then unset command_user; else command_user="$u:$g"; fi
 	# supervise-daemon opens the log as command_user.
 	checkpath -f -m 0644 -o "$u:$g" /var/log/tsx-panel-app.log
+	start_pre_mdns
+}
+start_pre_mdns() {
+	"$command" --mdns-wanted || return 0
+	# avahi-daemon may not be in the runlevel (a panel that got the package
+	# with an update). A failure here does not stop the panel app.
+	rc-service -q avahi-daemon start >/dev/null 2>&1 || ewarn "avahi-daemon did not start: no mDNS announcement"
+}
+start_post() {
+	"$command" --mdns-add || ewarn "no mDNS announcement"
+}
+stop_post() {
+	"$command" --mdns-remove
 }
