@@ -637,7 +637,7 @@ A board can turn on an announcement with `PANEL_APP_MDNS=yes` in `/etc/tsx/panel
 
 1. After the start, the service runs `tsx-panel-app-run --mdns-add`. It writes `/etc/avahi/services/tsx-panel-app.service`.
 2. `avahi-daemon` reads the file at once and announces `_esphomelib._tcp` on port 6053 (`PANEL_APP_API_PORT`).
-3. After the stop, the service runs `tsx-panel-app-run --mdns-remove`. It deletes the file, and the announcement ends.
+3. After the stop, the service runs `tsx-panel-app-run --mdns-remove`. It deletes the file and the cron line (see "Announce again"), and the announcement ends.
 
 The service name is the device name. The TXT records are those that an ESPHome device sends:
 
@@ -651,7 +651,19 @@ The service name is the device name. The TXT records are those that an ESPHome d
 
 The records have no `version`, `platform` or `project_name`. Home Assistant needs only `mac`. The file has no key.
 
-Home Assistant matches the discovered device with the entry that has the same MAC. If the host of the entry is another address and the device is not connected, Home Assistant connects to the new address with the stored key. It checks that the device reports the same MAC and writes the new host to the entry. So the entry follows the panel after each DHCP change. If the entry is connected, Home Assistant keeps it. `avahi-daemon` announces the new address by itself when the address of the interface changes.
+Home Assistant matches the discovered device with the entry that has the same MAC. If the host of the entry is another address and the device is not connected, Home Assistant connects to the new address with the stored key. It checks that the device reports the same MAC and writes the new host to the entry. So the entry follows the panel after each DHCP change. If the entry is connected, Home Assistant keeps it (see "Announce again"). `avahi-daemon` announces the new address by itself when the address of the interface changes.
+
+### Announce again
+
+Home Assistant ignores a new announcement while it thinks that the device is connected. In `_async_validate_mac_abort_configured` of the ESPHome integration, an entry that is loaded and has `runtime_data.available` ends the flow with `already_configured`. When the panel changes its address, the old TCP connection does not end: no FIN or RST reaches Home Assistant. Home Assistant notices the dead connection about 90 s later. By then nobody announces again, because the announcement of the start is long past. The entry then stays on the old address.
+
+So the panel announces again while the program has no connection to Home Assistant. The service adds this line to `/etc/crontabs/root` after the start and removes it at the stop. The line ends with the marker `# tsx-panel-app-mdns`. The line of `tsx-autoupdate` is a different line and stays. `crond` runs the command once each minute:
+
+```
+* * * * * /usr/local/sbin/tsx-panel-app-run --mdns-refresh >/dev/null 2>&1 # tsx-panel-app-mdns
+```
+
+`--mdns-refresh` does nothing unless all of these are true: `PANEL_APP_MDNS=yes`, the service file exists, the process in `/run/tsx/panel-app.state` (line `pid`) runs, and the line `ha` of that file is `off`. Then it counts the time from the first minute with `ha off`. When the time reaches 2, 4 and 8 minutes, and then every 15 minutes, it deletes the service file, waits 3 s and writes it again. Avahi sends a goodbye and a new announcement. With the line `ha on` the count resets. The count is in `/run/tsx/panel-app/mdns-refresh.state` (the lines `since` and `n`), so it is gone after a reboot and after each start of the service. Because `crond` runs once each minute, each refresh is up to 60 s late. A panel that never connects (for example no key in Home Assistant yet) announces again every 15 minutes. This is harmless.
 
 Choice of the method. Three ways were possible:
 
@@ -664,7 +676,7 @@ Choice of the method. Three ways were possible:
 Limits:
 
 - Multicast does not cross VLANs. The panel and Home Assistant must be on one network, or an mDNS reflector (for example the mDNS option of the router or `avahi-daemon` with `enable-reflector=yes`) must connect the two networks.
-- The board package depends on `avahi`. The service starts `avahi-daemon` when it is not running.
+- The board package depends on `avahi`. The re-announcement needs `crond` (busybox). The service starts `avahi-daemon` when it is not running.
 - Do not set `PANEL_APP_MDNS=yes` on a board whose program announces itself, for example the boards that run `tsx-esphome`. Two announcements of one device would conflict.
 - The record `api_encryption` follows the key file at the start of the service. After a change from no key to a key, restart the service.
 

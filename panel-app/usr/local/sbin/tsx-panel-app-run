@@ -16,6 +16,9 @@
 #   tsx-panel-app-run --mdns-add     (root, the service runs it after the start)
 #                                write the avahi service file of the API
 #   tsx-panel-app-run --mdns-remove  (root, after the stop) remove that file
+#   tsx-panel-app-run --mdns-refresh (root, cron, every minute) announce again
+#                                while the program has no Home Assistant
+#                                connection
 #   tsx-panel-app-run --prepare  (root, the service runs it before the start)
 #                                save the identity, make the folders of the
 #                                program and give them, the sysfs files of
@@ -45,9 +48,15 @@
 # which makes avahi-daemon announce _esphomelib._tcp on port 6053 with the
 # TXT records of an ESPHome device (mac, friendly_name, network, board,
 # api_encryption). Home Assistant then finds the panel by its MAC and follows
-# a new address by itself.
+# a new address by itself. Home Assistant ignores an announcement while it
+# still holds a dead connection to the old address (about 90 s after a move),
+# so --mdns-refresh announces again (the file is removed, then written again)
+# while /run/tsx/panel-app.state says "ha off": after 2, 4 and 8 minutes, then
+# every 15 minutes. The service adds the cron line for it to
+# /etc/crontabs/root (marker "# tsx-panel-app-mdns") and removes it at the stop.
 #
-# Test hooks: TSX_AVAHI_SERVICES (/etc/avahi/services), TSX_ESPHOME_KEY
+# Test hooks: TSX_AVAHI_SERVICES (/etc/avahi/services), TSX_CRONTAB
+# (/etc/crontabs/root), TSX_NOW (epoch seconds), TSX_MDNS_PAUSE (3 s), TSX_ESPHOME_KEY
 # (/run/tsx/esphome.key), TSX_PANEL_APP_CONF, TSX_PANEL_APP_BOARD_CONF,
 # TSX_PANEL_APP_STATE_CONF, TSX_SYS_NET (default /sys/class/net),
 # TSX_HOSTNAME (default: the host name), TSX_RUN_DIR (/run/tsx),
@@ -154,9 +163,24 @@ mdns_xml() {
 EOX
 }
 
+CRONTAB=${TSX_CRONTAB:-/etc/crontabs/root}
+CRON_MARK='# tsx-panel-app-mdns'
+REFRESH_STATE=$PA_RUN/mdns-refresh.state
+
+# cron_drop: remove the cron line of --mdns-refresh (the line of tsx-autoupdate stays)
+cron_drop() { [ -f "$CRONTAB" ] && sed -i "\\|$CRON_MARK\$|d" "$CRONTAB"; return 0; }
+
+# cron_put: make sure that the cron line is there once
+cron_put() {
+	cron_drop
+	d=$(dirname "$CRONTAB")
+	mkdir -p "$d" && [ -f "$CRONTAB" ] || (umask 077; : > "$CRONTAB") || return 1
+	echo "* * * * * $0 --mdns-refresh >/dev/null 2>&1 $CRON_MARK" >> "$CRONTAB"
+}
+
 case "${1:-}" in
 --mdns-wanted) mdns_wanted; exit $?;;
---mdns-remove) rm -f "$AVAHI_FILE"; exit 0;;
+--mdns-remove) rm -f "$AVAHI_FILE" "$REFRESH_STATE"; cron_drop; exit 0;;
 esac
 
 host=${TSX_HOSTNAME:-$(hostname 2>/dev/null)}
@@ -192,13 +216,54 @@ if [ -n "$new" ] && [ -n "$MAC" ] && [ "${1:-}" != --print ] && [ -w "$(dirname 
 	} > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATE_CONF" && log "identity saved in $STATE_CONF"
 fi
 
+# mdns_write: write the avahi service file (atomically)
+mdns_write() {
+	mkdir -p "$AVAHI_DIR" && tmp="$AVAHI_FILE.tmp.$$" && mdns_xml > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$AVAHI_FILE" \
+		|| { rm -f "$AVAHI_FILE.tmp.$$"; log "cannot write $AVAHI_FILE"; return 1; }
+}
+
 if [ "${1:-}" = --mdns-add ]; then
-	mdns_wanted || { rm -f "$AVAHI_FILE"; exit 0; }
+	rm -f "$REFRESH_STATE"
+	mdns_wanted || { rm -f "$AVAHI_FILE"; cron_drop; exit 0; }
 	[ -n "$MAC" ] || { log "no MAC: no mDNS announcement"; exit 0; }
 	case "$PANEL_APP_API_PORT" in ''|*[!0-9]*) log "PANEL_APP_API_PORT '$PANEL_APP_API_PORT' is not a number"; exit 1;; esac
-	mkdir -p "$AVAHI_DIR" && tmp="$AVAHI_FILE.tmp.$$" && mdns_xml > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$AVAHI_FILE" \
-		|| { rm -f "$AVAHI_FILE.tmp.$$"; log "cannot write $AVAHI_FILE"; exit 1; }
+	mdns_write || exit 1
+	cron_put || log "cannot write $CRONTAB: no re-announcement"
 	log "mDNS: announcing _esphomelib._tcp for $NAME (port $PANEL_APP_API_PORT)"
+	exit 0
+fi
+
+# --mdns-refresh (cron, every minute). Home Assistant keeps a dead connection
+# to the old address of a panel for about 90 s and then ignores the
+# announcement of the new address (entry loaded and available). So, while the
+# program has no Home Assistant connection ("ha off" in panel-app.state), the
+# announcement is made again: at 2, 4 and 8 minutes after the first minute
+# with "ha off", then every 15 minutes. "ha on" resets the count.
+if [ "${1:-}" = --mdns-refresh ]; then
+	mdns_wanted && [ -f "$AVAHI_FILE" ] && [ -n "$MAC" ] || exit 0
+	st=$RUN/panel-app.state
+	pid=$(sed -n 's/^pid //p' "$st" 2>/dev/null | head -n 1)
+	case "$pid" in ''|*[!0-9]*) rm -f "$REFRESH_STATE"; exit 0;; esac
+	kill -0 "$pid" 2>/dev/null || { rm -f "$REFRESH_STATE"; exit 0; }
+	ha=$(sed -n 's/^ha //p' "$st" 2>/dev/null | head -n 1)
+	[ "$ha" = off ] || { rm -f "$REFRESH_STATE"; exit 0; }
+	now=${TSX_NOW:-$(date +%s)}
+	since= n=0
+	if [ -r "$REFRESH_STATE" ]; then
+		since=$(sed -n 's/^since=//p' "$REFRESH_STATE"); n=$(sed -n 's/^n=//p' "$REFRESH_STATE")
+	fi
+	case "$since" in ''|*[!0-9]*) since=$now; n=0;; esac
+	case "$n" in ''|*[!0-9]*) n=0;; esac
+	# seconds after "since" at which refresh number n+1 is due
+	case $n in 0) due=120;; 1) due=240;; 2) due=480;; *) due=$((480 + 900 * (n - 2)));; esac
+	if [ $((now - since)) -ge "$due" ]; then
+		rm -f "$AVAHI_FILE"
+		sleep "${TSX_MDNS_PAUSE:-3}"
+		mdns_write || exit 1
+		n=$((n + 1))
+		log "mDNS: announced again (no Home Assistant connection for $((now - since)) s, refresh $n)"
+	fi
+	mkdir -p "$PA_RUN" && printf 'since=%s\nn=%s\n' "$since" "$n" > "$REFRESH_STATE.$$" && mv -f "$REFRESH_STATE.$$" "$REFRESH_STATE"
 	exit 0
 fi
 

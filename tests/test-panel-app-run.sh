@@ -167,5 +167,55 @@ printf 'PANEL_APP_MDNS=yes\n' > "$T/board.conf"
 sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"
 mdns --mdns-wanted && ok "the board file can turn it on" || bad "board file opt-in"
 
+echo "== mDNS: cron line and re-announcement (--mdns-refresh) =="
+export TSX_RUN_DIR="$T/mrun" TSX_CRONTAB="$T/crontab" TSX_MDNS_PAUSE=0
+mkdir -p "$T/mrun" "$T/net/eth9"; echo "a0:b1:c2:d3:e4:f5" > "$T/net/eth9/address"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/board.conf"
+sed -i '/^PANEL_APP_MDNS=/d;/^PANEL_APP_API_PORT=/d' "$T/panel-app.conf"
+echo 'PANEL_APP_MDNS=yes' >> "$T/panel-app.conf"
+printf 'NAME="my-panel"\nFRIENDLY_NAME="P"\nMAC="02:10:7F:8C:E8:CD"\n' > "$T/state/panel-app.conf"
+rm -rf "$AV"; SVC=$AV/tsx-panel-app.service
+printf '*/15 * * * * /usr/local/sbin/tsx-autoupdate >/dev/null 2>&1 # tsx-autoupdate\n' > "$T/crontab"
+mdns --mdns-add > /dev/null 2>&1
+grep -c 'tsx-panel-app-run --mdns-refresh' "$T/crontab" | grep -qx 1 && grep -q '^\* \* \* \* \* ' "$T/crontab" && ok "cron line: every minute, once" || bad "cron line: $(cat "$T/crontab")"
+grep -q '# tsx-autoupdate$' "$T/crontab" && ok "the line of tsx-autoupdate stays" || bad "autoupdate line lost"
+mdns --mdns-add > /dev/null 2>&1; [ "$(grep -c mdns-refresh "$T/crontab")" = 1 ] && ok "a second --mdns-add keeps one cron line" || bad "cron lines: $(cat "$T/crontab")"
+state() { printf 'pid %s\nstarted 1\nfirst_frame 2\nha_connected 0\nha %s\n' "$1" "$2" > "$T/mrun/panel-app.state"; }
+refresh() { TSX_NOW=$1 mdns --mdns-refresh > "$T/r.out" 2>&1; }
+stamp() { stat -c %Y.%N "$SVC" 2>/dev/null; }
+# a marker in the file shows a rewrite
+mark() { echo '<!-- m -->' >> "$SVC"; }
+rewritten() { ! grep -q '<!-- m -->' "$SVC"; }
+state $$ off
+mark; refresh 1000; rewritten && bad "first minute: rewritten" || ok "ha off, first minute: only the clock starts"
+[ -f "$T/mrun/panel-app/mdns-refresh.state" ] && grep -qx 'since=1000' "$T/mrun/panel-app/mdns-refresh.state" || bad "state: $(cat "$T/mrun/panel-app/mdns-refresh.state" 2>&1)"
+refresh 1060; rewritten && bad "60 s: rewritten" || ok "60 s: no refresh"
+refresh 1119; rewritten && bad "119 s: rewritten" || ok "119 s: no refresh"
+refresh 1120; rewritten && [ -f "$SVC" ] && ok "120 s: removed and written again" || bad "120 s: no refresh"
+grep -q 'refresh 1' "$T/r.out" && ok "the log tells" || bad "log: $(cat "$T/r.out")"
+mark; refresh 1239; rewritten && bad "239 s: rewritten" || ok "239 s: no second refresh"
+refresh 1240; rewritten && ok "240 s: second refresh" || bad "240 s"
+mark; refresh 1479; rewritten && bad "479 s" || ok "479 s: none"
+refresh 1480; rewritten && ok "480 s: third refresh" || bad "480 s"
+mark; refresh 2379; rewritten && bad "1379 s" || ok "1379 s: none"
+refresh 2380; rewritten && ok "1380 s: refresh every 15 minutes" || bad "1380 s"
+mark; refresh 3279; rewritten && bad "2279 s" || ok "2279 s: none"
+refresh 3280; rewritten && ok "2280 s: next 15-minute refresh" || bad "2280 s"
+mark; state $$ on; refresh 9000; rewritten && bad "ha on: rewritten" || ok "ha on: nothing"
+[ ! -e "$T/mrun/panel-app/mdns-refresh.state" ] && ok "ha on resets the count" || bad "state stays"
+state $$ off; mark; refresh 9100; refresh 9220; rewritten && ok "after ha off again: 120 s counted from the new start" || bad "restart of the count"
+mark; state 999999999 off; refresh 20000; refresh 20200; rewritten && bad "dead program: rewritten" || ok "no program process: nothing"
+state $$ off; rm -f "$SVC"; refresh 30000; refresh 30200; [ ! -e "$SVC" ] && ok "no service file (service stopped): nothing" || bad "file made by refresh"
+mdns --mdns-add >/dev/null 2>&1; mark; state $$ off; rm -f "$T/mrun/panel-app/mdns-refresh.state"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"; echo 'PANEL_APP_MDNS=no' >> "$T/panel-app.conf"
+refresh 40000; refresh 40300; rewritten && bad "off: rewritten" || ok "PANEL_APP_MDNS=no: nothing"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"; echo 'PANEL_APP_MDNS=yes' >> "$T/panel-app.conf"
+mdns --mdns-add >/dev/null 2>&1; echo 'since=5\nn=1' > "$T/mrun/panel-app/mdns-refresh.state"
+mdns --mdns-add >/dev/null 2>&1; [ ! -e "$T/mrun/panel-app/mdns-refresh.state" ] && ok "--mdns-add resets the count" || bad "count kept"
+mdns --mdns-remove; [ ! -e "$SVC" ] && ! grep -q mdns-refresh "$T/crontab" && grep -q '# tsx-autoupdate$' "$T/crontab" && ok "--mdns-remove: file and cron line gone, autoupdate line stays" || bad "remove: $(cat "$T/crontab")"
+rm -f "$T/crontab"; mdns --mdns-add >/dev/null 2>&1; [ "$(stat -c %a "$T/crontab")" = 600 ] && ok "a new crontab has mode 600" || bad "crontab mode"
+sed -i '/^PANEL_APP_MDNS=/d' "$T/panel-app.conf"; echo 'PANEL_APP_MDNS=no' >> "$T/panel-app.conf"
+mdns --mdns-add >/dev/null 2>&1; ! grep -q mdns-refresh "$T/crontab" && [ ! -e "$SVC" ] && ok "PANEL_APP_MDNS=no: --mdns-add removes file and cron line" || bad "off cleanup"
+
 echo "== $N passed, $F failed"
 [ "$F" = 0 ]
