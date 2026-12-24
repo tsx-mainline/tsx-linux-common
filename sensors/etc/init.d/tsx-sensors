@@ -1,0 +1,53 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+description="Light sensor to brightness, and presence (tsx-sensors)"
+supervisor=supervise-daemon
+command=/usr/local/sbin/tsx-sensors
+respawn_delay=5
+respawn_max=0
+output_log=/var/log/tsx-sensors.log
+error_log=/var/log/tsx-sensors.log
+extra_started_commands="reload"
+
+# A board that loads sensor firmware in its own service sets rc_after in
+# /etc/conf.d/tsx-sensors.
+depend() {
+	need localmount
+	after udev-settle tsx-config tsx-data
+	before tsx-idled tsx-esphome tsx-mqtt
+}
+
+start() {
+	checkpath -d -m 0755 /run/tsx
+	rm -f /run/tsx/sensors.ready
+	# a panel without these sensors: nothing to run, no failure
+	if ! /usr/local/sbin/tsx-sensors --probe 2>/dev/null; then
+		einfo "tsx-sensors: no sensor here, not started"
+		return 0
+	fi
+	default_start || return $?
+	# The Home Assistant services list the entities once, at their start.
+	# Wait for the first pass, which writes the state files.
+	i=0
+	while [ ! -e /run/tsx/sensors.ready ] && [ "$i" -lt 40 ]; do
+		sleep 0.25
+		i=$((i + 1))
+	done
+	return 0
+}
+
+stop() {
+	[ -e "/run/supervise-$RC_SVCNAME.pid" ] || return 0
+	default_stop
+}
+
+stop_post() {
+	rm -f /run/tsx/als-level
+	return 0
+}
+
+reload() {
+	ebegin "Reloading tsx-sensors"
+	supervise-daemon "$RC_SVCNAME" --signal HUP
+	eend $?
+}

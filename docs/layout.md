@@ -348,10 +348,10 @@ The test hooks of these commands are `TSX_SETUP_STATE_DIR`, `TSX_PANEL_LAYOUT_FI
 | Command | Runs |
 |---|---|
 | `tests/run-all.sh` | The host tests that need no compiler |
-| `tests/run-all.sh --c` | Also the C tests (`tsx-idled`, `tsx-buttons`, `tsx-splash`, `tsx-bench`, the overlay layout, the state files of the panel app) |
+| `tests/run-all.sh --c` | Also the C tests (`tsx-idled`, `tsx-buttons`, `tsx-splash`, `tsx-bench`, the overlay layout, the state files of the panel app) and `test-sensors.sh`, which needs a Rust toolchain and prints `SKIPPED` without one |
 | `tests/run-all.sh --net` | Also the ESPHome tests `test-esphome.sh`, `test-esphome-ledbar.sh` and `test-esphome-wakewords.sh` (need pip) |
 | `tests/test-tsx-data-chroot.sh` | The `tsx-data` test. It needs a container and is not in the list |
-| `ci/lint.sh` | The lint: shell syntax, Python byte-compile, init script modes, proprietary files, doc links |
+| `ci/lint.sh` | The lint: shell syntax, Python byte-compile, init script modes, proprietary files, doc links, and `cargo fmt` and `clippy` of `sensors/` on a host with a Rust toolchain |
 | `ci/check-generic.sh` | The gate: no family name, chip or family value outside `docs/`. See "The generic gate" |
 
 A test that needs a board file uses the made-up board in `tests/boards/fake`. A test sources `tests/lib/board.sh`, which sets `TSX_BOARD_CONF` and `TSX_BOARD_BIN`. The board holds `board.sh`, `panel-board.conf`, `buttons-board.conf` and `motd.board`. It also holds a fake plugin for each plugin folder: `config.d/fakeopt.sh` and `esphome.d/fakeent.py`. A test of a loader sets the test hook of the folder to a copy of the folder. `test-config-plugins.sh` covers `config.d`. `test-shim-plugins.sh` and `test-esphome.sh` cover `esphome.d`. The values of the board differ from the values of every real family. So a test fails when shared code has a family value built in. `test-board-fake.sh` runs the shared scripts against this board and against a second made-up board. It also runs `kiosk-session` with fake `kiosk.d` hooks.

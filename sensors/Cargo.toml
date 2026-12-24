@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "tsx-sensors"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "GPL-2.0-or-later"
+description = "Light sensor to brightness, and presence, for the TSX panels"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

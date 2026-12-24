@@ -17,6 +17,23 @@ jobs:
       - name: ci/check-generic.sh
         run: ci/check-generic.sh
 
+  sensors:
+    name: sensor daemon (Rust)
+    # The Alpine release of the packages has the Rust version that builds
+    # them. The jobs below have no such toolchain and skip this test.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo fmt, clippy and tests/test-sensors.sh
+        run: |
+          docker run --rm -e TSX_TEST_REQUIRE_RUST=1 -v "$PWD:/w:ro" -w /w alpine:3.24 sh -ec '
+            apk add -q --no-progress bash busybox cargo coreutils grep python3 rust rust-clippy rustfmt
+            export CARGO_TARGET_DIR=/tmp/target PYTHONDONTWRITEBYTECODE=1
+            cargo fmt --manifest-path sensors/Cargo.toml --check
+            cargo clippy --quiet --locked --offline --manifest-path sensors/Cargo.toml --all-targets \
+              -- -D clippy::correctness -D clippy::suspicious
+            bash tests/test-sensors.sh'
+
   host-tests:
     name: host tests
     # An arm64 runner. gcc, busybox, jq, libmpv2 and python3-venv all exist for

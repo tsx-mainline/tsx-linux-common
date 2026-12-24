@@ -41,6 +41,18 @@ while IFS= read -r f; do
 done < <(find . -name '*.py' -not -path './.git/*')
 find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} + 2>/dev/null
 
+echo "== cargo fmt and clippy (sensors/) =="
+. tests/lib/rust.sh
+if why=$(rust_ok) && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then
+	target=$(mktemp -d)
+	cargo fmt --manifest-path sensors/Cargo.toml --check || { echo "FAIL: cargo fmt"; fail=1; }
+	CARGO_TARGET_DIR=$target cargo clippy --quiet --locked --offline --manifest-path sensors/Cargo.toml --all-targets \
+		-- -D clippy::correctness -D clippy::suspicious || { echo "FAIL: cargo clippy"; fail=1; }
+	rm -rf "$target"
+else
+	echo "SKIPPED: ${why:-no rustfmt or clippy on this host}"
+fi
+
 echo "== init scripts are executable =="
 for f in */etc/init.d/*; do
 	[ -x "$f" ] || { echo "FAIL: $f is not executable"; fail=1; }
