@@ -29,9 +29,9 @@ Four places write the two settings:
 - The Home Assistant entities "Update mode" (a select) and "Automatic restart" (a switch). See [ESPHome device](esphome.md) and [Panel app](panel-app.md).
 - The Panel section of the [setup page](setup.md).
 - The keys `UPDATE_MODE` (`auto` or `manual`) and `UPDATE_AUTO_RESTART` (`on` or `off`) of `panel.conf` (`tsx-config set`).
-- `/etc/tsx/autoupdate.conf`.
+- `/etc/tsx/autoupdate.conf`. This user file holds only your changes. The defaults are in `/usr/local/share/tsx/defaults/autoupdate.conf`.
 
-`tsx-config apply` writes the keys of `panel.conf` to `/run/tsx/autoupdate.conf`. `tsx-autoupdate` reads `/etc/tsx/autoupdate.conf` and then that file, so the values of `panel.conf` win. A key that is not set in `panel.conf` leaves the value of `/etc/tsx/autoupdate.conf`. `tsx-autoupdate` reads the files at each run, so no service restart is needed.
+`tsx-config apply` writes the keys of `panel.conf` to `/run/tsx/autoupdate.conf`. `tsx-autoupdate` reads the defaults, then `/etc/tsx/autoupdate.conf` and then that file, so the values of `panel.conf` win. A key that is not set in `panel.conf` leaves the value of `/etc/tsx/autoupdate.conf`. `tsx-autoupdate` reads the files at each run, so no service restart is needed.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -49,9 +49,11 @@ The service `tsx-autoupdate` adds a line to `/etc/crontabs/root`. `crond` runs `
 1. It runs `apk update` and `apk upgrade --simulate`. The pending list holds the upgrades and the new packages (a new dependency of an upgraded package).
 2. In the mode `auto`, it installs only inside `WINDOW` and only while the screen is idle. In the mode `manual`, it stops here.
 3. After the install, it runs the board step `tsx_board_post_update`, if the board has one (see [Board hooks](#board-hooks)).
-4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail.
+4. Then it restarts the panel if a package in the list needs a restart, `AUTO_RESTART` is on, the time is inside `WINDOW`, and the board step did not fail. On a board with a board hook, a package that `apk upgrade` changed, added or removed, and that needs a restart although the check did not list it, also counts (see [The restart decision](#the-restart-decision)).
 
 If an earlier install left "restart required" and `AUTO_RESTART` is on later, the next run in the window with an idle screen restarts the panel.
+
+`apk update` runs with `--no-logfile --timeout 20` (seconds for each connection, and with no progress; apk's own default is 60), before the run takes its lock (see [One run at a time](#one-run-at-a-time)). `apk info -v` (the installed packages) runs with `--no-network`. With no way out to the network (a WAN that drops every packet), apk-tools 3 would otherwise wait 60 s for each address of each repository, also in `apk info -v` (it fetches a missing index). A check then takes about 20 s for each address of the repositories (about 4 minutes for the four repositories of a panel, 12 addresses), and the boot makes no network call. The check then shows the repositories as unreachable, so nothing installs.
 
 ## Versions
 
@@ -105,8 +107,11 @@ A board can define two functions in `board.sh`. Both are optional. Without them,
 
 | Function | When it runs | Use |
 |---|---|---|
-| `tsx_board_pre_update` | After the check found packages, before `apk upgrade` | A board with A/B boot arms its boot slot, so that a bad upgrade falls back to the old system. |
-| `tsx_board_post_update` | After `apk upgrade`, before the restart | A board writes the new kernel into its boot partition. |
+| `tsx_board_install_check` | First, before anything is fetched or changed | A read-only check. A non-zero status stops the install (`last_result` `install check rc=N`); nothing is fetched or written. A board with A/B boot refuses a boot of the other slot here. |
+| `tsx_board_pre_update` | After the check found packages, before `apk upgrade` | A board with A/B boot arms its boot slot when a restart follows, so that a bad upgrade falls back to the old system. |
+| `tsx_board_post_update` | After `apk upgrade`, before the restart | A board writes the new kernel into its boot partition when a restart follows. |
+
+Before each call, `tsx-autoupdate` sets the shell variable `TSX_UPDATE_RESTART`: `1` when the install needs a restart (it follows a good step), `0` when it needs none. See [The restart decision](#the-restart-decision).
 
 `tsx-autoupdate` writes the output of both functions to the log. A plain `apk upgrade` runs neither function. On a board that has them, install the packages with `tsx-autoupdate` (or the Install button of Home Assistant).
 
@@ -140,7 +145,7 @@ The status file keeps the state in the field `post_update`:
 
 On a board with the function, each new boot ends a stale `in_progress` (no run survives a boot). A board without the function keeps the old behaviour.
 
-A new try with no pending package runs only `tsx_board_post_update`, not `tsx_board_pre_update`. So the function must be safe to run again alone, and it must prepare the restart itself (a board with A/B boot arms its slot in it). After a good new try, the state "restart required" applies, because the function can change what the next boot starts. If packages are pending, the new try is a full install, with both functions. Then a good function also sets "restart required", also when the packages of that install need no restart.
+A new try with no pending package runs only `tsx_board_post_update`, not `tsx_board_pre_update`, with `TSX_UPDATE_RESTART=1`. So the function must be safe to run again alone, and it must prepare the restart itself (a board with A/B boot arms its slot in it). After a good new try, the state "restart required" applies, because the function can change what the next boot starts. If packages are pending, the new try is a full install, with both functions. Then a good function also sets "restart required", also when the packages of that install need no restart.
 
 While the state is not empty, nothing asks for a restart. `restart_required` is false in `update-ha-state.json`, and Home Assistant shows this:
 
@@ -153,17 +158,71 @@ The notes name the step and the meaning of the status when the board gives them:
 
 `last_result` is `post-update hook rc=1` or `post-update hook rc=N (held)`. After a failed `apk upgrade` it also names that failure: `apk upgrade rc=3; post-update hook rc=1`. `tsx-autoupdate status` shows the line `board step` while the state is not empty.
 
-`tsx-autoupdate post-update` runs the function once, by hand. It shows the output on the terminal and in the log, and it never restarts the panel. After status 0 the state is empty and "restart required" is set: Install (`tsx-autoupdate now`) or `reboot` restarts the panel. After status 1 during a hold, the hold and the restart block stay. Use it after a hold, when the cause is clear, and after a plain `apk upgrade`.
+`tsx-autoupdate post-update` runs the function once, by hand, with `TSX_UPDATE_RESTART=1`. It shows the output on the terminal and in the log, and it never restarts the panel. After status 0 the state is empty and "restart required" is set: Install (`tsx-autoupdate now`) or `reboot` restarts the panel. After status 1 during a hold, the hold and the restart block stay. Use it after a hold, when the cause is clear, and after a plain `apk upgrade`.
 
 A board can also define `tsx_board_update_status`. It prints a line when the boot state of the board does not match the installed packages (for example a kernel from a plain `apk upgrade`). `tsx-autoupdate status` shows it as the line `boot`.
 
+### The restart decision
+
+`tsx-autoupdate` tells the board functions if the install needs a restart. Before each call it sets the shell variable `TSX_UPDATE_RESTART` to `1` or `0`. With `1` the restart follows a good step, when `AUTO_RESTART` and the window allow it (else "restart required" stays). The variable is never exported. A value from the environment is dropped when `tsx-autoupdate` starts. So a board can tell the decision from an exported value: the board of the UC-P10 counts an exported value, or no value (an older `tsx-autoupdate`), as `1`.
+
+| Call | `TSX_UPDATE_RESTART` |
+|---|---|
+| `tsx_board_pre_update` | `1` when a pending package needs a restart (the restart rule; on a board that opts in, also [by files](#the-restart-class-by-files)), or when the board step of an earlier install is not done (`owed`, `retry 1`). Else `0`. |
+| `tsx_board_post_update` after `apk upgrade` | The value of the pre hook. Or `1` when `apk upgrade` changed, added or removed a package that needs a restart although the check did not list it (for example, the index changed between the check and the install). `tsx-autoupdate` compares `apk info -v` before and after `apk upgrade`: a line in only one of the two lists is a change (a package that apk replaces with the same version is not seen). An empty list after it counts as such a change. |
+| `tsx_board_post_update` in a new try with nothing pending, and in `tsx-autoupdate post-update` | Always `1`. |
+
+So the post hook never gets `0` when the pre hook got `1`. A board that does its work only at `1` finishes in the post hook what it started in the pre hook.
+
+With `1` after an unlisted package (the safety net), the restart follows a good step, as for a listed package: `restart_required` is set, and the panel restarts when `AUTO_RESTART` and the window allow it. A failed step stops the restart as always (`retry 1` or `hold N`). After a failed `apk upgrade` the panel does not restart, as before.
+
+With `0`, a board with A/B boot (the UC-P10, `docs/boot-control.md` of uc-pxx-linux) arms nothing and writes no boot partition: the install is a plain `apk upgrade`, as on a plain Alpine system, and the unit does not restart.
+
+The compare of the installed packages runs only on a board with a board hook. A board without hooks keeps the decision of the check alone, as before.
+
+### The restart class by files
+
+The name rule (the kernel, musl, openrc, busybox, `tsx-*` and the packages of the board prefix) is a floor. A board with a board hook can also set `TSX_RESTART_BY_FILES=on` in `board.sh` (owner 2026-11-20 for the UC-P10: "Dynamic, by files"). Alpine has no way for a package to ask for a restart, so `tsx-autoupdate` looks at the files. When the name rule gives no restart and no board step is open, the install, before the pre hook:
+
+1. runs `/usr/local/libexec/tsx/tsx-restart-class --service "$TSX_BOOT_PATH_SERVICES" owned NAME...` (python3, read only): when an installed version already owns a file of the boot path, the decision is 1 and nothing is fetched;
+2. else fetches the pending packages by name: `apk fetch --timeout 20 -o /var/lib/tsx/autoupdate/fetch NAME...` (the folder of the state, on `/data` on a panel with tsx-data; it is removed after the decision, and at the next boot after a power loss). So these packages are downloaded twice: once here, once by `apk upgrade`. apk-tools 3 (3.0.9) refuses a version in `apk fetch` (`NAME=VERSION`, `NAME~VERSION`, `NAME>=VERSION`: "unable to select package"), and `apk fetch NAME` takes the best version of the repositories, which is not always the version that `apk upgrade` installs (for example when the world holds `NAME<3`). So the folder must then hold exactly the file `NAME-VERSION.apk` of each pending version (the version of the check) and nothing else; a missing file, another version or one more file gives the decision 1 (the log names the file), and the classifier does not run;
+3. runs `tsx-restart-class --service "$TSX_BOOT_PATH_SERVICES" decide FOLDER NAME=VERSION...`.
+
+The exit status of the classifier is the decision: 10 means `0` (no restart); any other status (1, an error, a crash) means `1`. Its output (one line for each package and a last line `decision N`) goes to the log only.
+
+The classifier computes the boot path of the running system: `/sbin/init`, `/etc/inittab` and its programs, OpenRC, every service of the `sysinit` and `boot` runlevels and of `TSX_BOOT_PATH_SERVICES` (default-runlevel services that the board names, for example the one that marks the boot) with their `/etc/init.d` and `/etc/conf.d` files and the programs that they name (on purpose more than they need: every absolute path and every word that is a program in `PATH`; a script that the boot path runs is read the same way), `/etc/fstab`, `/etc/rc.conf`, `/etc/modules`, `/etc/sysctl.conf`, the mount, fsck, modprobe and depmod tools, the musl loader, the folders `/lib/modules`, `/lib/firmware`, `/boot`, `/etc/runlevels/sysinit`, `/etc/runlevels/boot`, `/etc/init.d`, `/etc/conf.d` (every service file), the udev folders (`/etc/udev`, `/lib/udev`), `modprobe.d`, `modules-load.d` and `sysctl.d` (under `/etc`, `/lib` and `/usr/lib`), and the shared libraries of all these programs, transitively (`DT_NEEDED` and `PT_INTERP`, read from the ELF files; no program runs). Symlinks of folders are resolved (a `/usr` merge). A pending package is of the restart class when its installed version owns a file of the boot path (this covers a new version that removes the file), when a file of the new version (the file list of the fetched `.apk`) is on the boot path or under one of its folders, when it declares itself (a file under `usr/share/tsx/restart-class/`), when the new version has an install script (`.pre-install`, `.post-install`, `.pre-upgrade`, `.post-upgrade`, `.trigger`, …) and is not on the reviewed script allowlist (empty: owner 2026-11-20, "packages that run install scripts or triggers count as restart class unless on a reviewed allowlist"), when a file of the new version fires an installed apk trigger (`/lib/apk/db/triggers`) whose owner is not on the reviewed trigger allowlist (busybox's applet links, ca-certificates, dbus, glib, fontconfig, shared-mime-info, desktop-file-utils, gtk-update-icon-cache, gdk-pixbuf, hicolor-icon-theme: caches that the boot does not read; kmod's depmod or eudev's rules trigger counts), or when an install script of the new version names the boot setup (`rc-update`, `/etc/runlevels`, `/etc/inittab`, `/etc/init.d`, `/etc/conf.d`, `/lib/modules`, `/boot`, `mkinitfs`, `/etc/fstab`, `/etc/rc.conf`, `/etc/modules`, `modprobe.d`, `modules-load.d`, `/etc/udev`, `depmod`, `sysctl`). A file name with a line break counts too. `/proc`, `/sys`, `/dev`, `/run` and `/tmp` are never read.
+
+Any doubt gives the restart class for the whole install: a failed fetch, a fetch folder that does not hold exactly `NAME-VERSION.apk` of each pending version, a missing or unreadable `.apk`, a `.apk` of another name or version, a classifier that is missing or exits with another status than 10, an ELF file of the boot path that cannot be read, or no installed database. A tagged world entry (`NAME@tag`) always gives `1`: the pending name then holds the tag, so the classifier knows no such package and `apk fetch` finds none. The decision goes to both hooks (`TSX_UPDATE_RESTART`) and to the restart, as for the name rule. `tsx-restart-class boot-owners` prints, read only, the installed packages that own a file of the boot path.
+
+The safety net counts more on such a board: a package that `apk upgrade` changed, added or removed although it was not pending (so the classifier did not see it) gives `1`, and so does an inspected package that `apk upgrade` installed in another version than the one the classifier read, or removed (an index that changed between the fetch and the upgrade, for example a repository that failed at the check and came back).
+
+`reboot_pending` of the check (the line "Restart needed after install" in Home Assistant) is still the name rule: the files are known only at the install.
+
+Cost, measured on the RC-10d base of the UC-P10 on an x86 build host: the boot path has 536 files from 27 services, and 82 of the 144 installed packages own a part of it (the C library and the loader, busybox, OpenRC, eudev, e2fsprogs, util-linux libraries, kmod, lvm2, zlib, zstd, OpenSSL, curl, python3, chrony, openssh, every `-openrc` and `-udev` subpackage, the tsx and uc-pxx packages, …). Computing it took 0.3 s. Listing chromium (150 MB) took 1.1 s more. On the panel's CPU, expect about ten times that.
+
 ### One run at a time
 
-`tsx-autoupdate now`, the scheduled run and `tsx-autoupdate post-update` take the lock `/run/tsx/autoupdate.lock` (`flock`, without a wait). When another run holds it, the new run logs "another tsx-autoupdate run is active" and ends. `post-update` then exits with 1, the others with 0. So no run restarts the panel in the middle of the `apk upgrade` of another run. `apk` and the board functions do not get the descriptor of the lock, so a program that they leave behind cannot keep it. The commands `check`, `refresh`, `boot`, `status`, `get` and `healthcheck` take no lock. A panel without `flock` runs without the lock.
+`tsx-autoupdate now`, the scheduled run, `tsx-autoupdate check` and `tsx-autoupdate post-update` take the lock `/run/tsx/autoupdate.lock` (`flock`, without a wait). When another run holds it, the new run logs "another tsx-autoupdate run is active" and ends. `post-update` then exits with 1, the others with 0. So no run restarts the panel in the middle of the `apk upgrade` of another run. `apk` and the board functions do not get the descriptor of the lock, so a program that they leave behind cannot keep it. The lock covers the part that reads and writes the state, installs, runs a board step or restarts. The `apk update` of `now`, of the scheduled run and of `check` runs before it, under a second lock, `/run/tsx/autoupdate-apk.lock` (also without a wait): one `apk update` at a time, and none while another run holds `/run/tsx/autoupdate.lock`. While `apk update` waits for the network, `/run/tsx/autoupdate.lock` is free (a program such as the step 2 of uc-pxx takes it then), and a run that finds it held after its `apk update` ends with a line on stderr (it writes nothing to the log or the state, which that program may copy). `apk update` holds the database lock of `apk` while it runs, so this order also keeps it away from the `apk upgrade` of another run. The commands `refresh`, `boot`, `status`, `get` and `healthcheck` take no lock. A panel without `flock` runs without the locks.
 
 ### Restart block
 
-On a board with `tsx_board_post_update`, `tsx-autoupdate` writes `/run/tsx/restart-block` at each status write: `busy` while an install with the function runs, `hold N` during a hold. Without a reason it removes the file. The command `reboot` of `tsx-panelctl` (the Restart button of Home Assistant and of the panel) then restarts nothing and logs the reason. `busy` counts only while a run holds the lock, so a file that a killed run left behind blocks nothing. On the console, `tsx-panelctl reboot --force` restarts anyway. A board without the function has no such file, and its restart works as before.
+On a board with `tsx_board_post_update`, `tsx-autoupdate` writes `/run/tsx/restart-block` at each status write: `busy` while an install with the function runs, `hold N` during a hold, and `hold retry 1` or `hold owed` while the step is not done (owner 2026-11-20: no restart before the step is done; a restart then could boot a state that the step did not prepare). `hold owed` holds also during an install with the function (the field is `owed` from the start of `apk upgrade`), and after a run that died without a boot (a stale `in_progress`); `busy` remains only for `tsx-autoupdate post-update` by hand from an empty state. Every `tsx-panelctl` blocks a first line that starts with `hold`. Without a reason it removes the file. The command `reboot` of `tsx-panelctl` (the Restart button of Home Assistant and of the panel) then restarts nothing and logs the reason. `busy` counts only while a run holds the lock, so a file that a killed run left behind blocks nothing. On the console, `tsx-panelctl reboot --force` restarts anyway. A board without the function has no such file, and its restart works as before (except during a STOP hold, below).
+
+### STOP holds
+
+A program outside `tsx-autoupdate` (the owner) can stop every install and restart until a person checks the panel. Example: step 2 of the mainline install on the UC-P10 (owner `step2`), when its check after the restart finds a change.
+
+- `tsx-autoupdate stop-hold set OWNER REASON...` sets the hold. `OWNER` is 1 to 32 characters of `a-z`, `0-9` and `-` (not first). `REASON` becomes one line of at most 200 characters. The hold is the file `/var/lib/tsx/autoupdate/holds/OWNER` (lines `owner`, `set` and `reason`). It is written to a temporary file, synced and renamed, so it stays across a power loss and a boot. Exit 0 only when the file reads back and `/run/tsx/restart-block` says the STOP. Exit 1: not done (the message says what is in place). Exit 2: a usage error. A second `set` of the same owner replaces the reason. The reason keeps only printable ASCII (other bytes become `?`).
+- `tsx-autoupdate stop-hold clear OWNER` ends the hold of `OWNER`. Only a person runs it, after a check of the panel. Exit 1 when `OWNER` has no hold. For an entry whose name is not a valid owner, the texts say `NAME as tsx-autoupdate stop-hold list shows it`.
+- `tsx-autoupdate stop-hold list` prints one line `stop-hold OWNER set TIME reason TEXT` for each hold. Exit 1 when there is none.
+
+`set` and `clear` take no lock (the owner may hold `/run/tsx/autoupdate.lock`). While any file is in `/var/lib/tsx/autoupdate/holds`:
+
+- No install starts: `tsx-autoupdate now` (Install) and the scheduled run log the STOP and stop. No board step starts: `tsx-autoupdate post-update` exits with 1. An install that already runs when the hold is set ends as it would, with its board step, but its restart is refused.
+- Nothing restarts the panel: not the restart after an install (also a STOP that was set while the install ran), not Install with "restart required", not the scheduled restart. `tsx-panelctl reboot` (the Restart button) refuses on every board. It reads the folder itself, and `/run/tsx/restart-block`, which is `hold stop OWNER` with a line `reason TEXT`. The status write of every command (`check`, `refresh`, `boot` and the others) writes it again and never removes it. On the console, `tsx-panelctl reboot --force` restarts anyway.
+- Home Assistant shows the title `STOP: check the panel`, the latest version `<release> (stopped)` (or the pending packages), and notes with the owner, the reason and what to do. `tsx-autoupdate status` shows the line `STOP hold` first.
+
+No command of `tsx-autoupdate` ends a STOP hold by itself: not a status write, a boot, an install or `post-update`. A STOP hold does not change the board step state (`post_update`): a board-step hold stays and ends as before, after the STOP hold is cleared.
 
 ## Restart rule
 
@@ -210,7 +269,8 @@ The panel app writes `/run/tsx/panel-app.state` at its start, at its first frame
 | `tsx-autoupdate boot` | Record the running release. The service calls it at each boot. |
 | `tsx-autoupdate get mode\|auto-restart` | Print a setting |
 | `tsx-autoupdate post-update` | Run the board step after an install (`tsx_board_post_update`) again, by hand. It never restarts the panel, and it sets "restart required" after a good step. See [Board hooks](#board-hooks). |
-| `tsx-autoupdate status` | The mode, the versions, the pending packages, "restart required", the last install, the health result, the repository state and, when one waits, a newer LED bar image |
+| `tsx-autoupdate stop-hold set OWNER REASON...`, `stop-hold clear OWNER`, `stop-hold list` | Set, end (a person only) or list a STOP hold. See [STOP holds](#stop-holds). |
+| `tsx-autoupdate status` | The STOP hold (if one is set), the mode, the versions, the pending packages, "restart required", the last install, the health result, the repository state and, when one waits, a newer LED bar image |
 
 | File | Contents |
 |---|---|
@@ -218,6 +278,8 @@ The panel app writes `/run/tsx/panel-app.state` at its start, at its first frame
 | `/run/tsx/update-ha-state.json` | The status for the Home Assistant entity Update, and the fields `restart_required`, `mode` and `auto_restart` |
 | `/run/tsx/update.state` | The same values as `key value` lines for the panel app and `tsx-panelctl`: `installed`, `latest`, `title`, `summary` (one line, `\n` for a newline), `in-progress`, `restart-required`, `mode`, `auto-restart` |
 | `/run/tsx/autoupdate.conf` | The override that `tsx-config apply` writes from `panel.conf` |
+| `/run/tsx/autoupdate.lock`, `/run/tsx/autoupdate-apk.lock` | The two locks (see [One run at a time](#one-run-at-a-time)) |
+| `/var/lib/tsx/autoupdate/holds/OWNER` | A STOP hold of `OWNER` (see [STOP holds](#stop-holds)) |
 | `/var/log/tsx-autoupdate.log` | The log |
 
 If only the repositories of this project (`APK_URL`) are unreachable, the status shows a warning and the Alpine updates still install. An unreachable Alpine repository stops the install.

@@ -8,7 +8,8 @@ adds these fields:
 
   * the Home Assistant URL, with "Find it automatically" and "Check"
   * the Home Assistant URL of "Log in with Home Assistant" (HA_URL, see
-    docs/setup.md), when it is not the origin of the page URL
+    docs/setup.md), when it is not the origin of the page URL (the origin of
+    the page URL counts for that login only while this plugin is loaded)
   * how the panel logs in (login form, long-lived token, trusted network)
   * the voice assistant and its wake word
   * the Bluetooth proxy (on, off or the default of the board)
@@ -21,7 +22,10 @@ code of tsx-setupd never names Home Assistant, MQTT or voice.
 
 What a plugin gives to tsx-setupd (all names are optional except NAME):
 
-  NAME               the name of the plugin
+  NAME               the name of the plugin. NAME "ha" (this file) also lets
+                     "Log in with Home Assistant" take the origin of the page
+                     URL when HA_URL is empty (docs/setup.md); without this
+                     plugin only HA_URL gives that login
   init(ctx)          called once. ctx.validate(key, value) runs the check of
                      tsx-config. ctx.show() returns the panel.conf values
                      (secrets masked). ctx.no_zeroconf is the test switch.
@@ -46,7 +50,8 @@ What a plugin gives to tsx-setupd (all names are optional except NAME):
                      fields that the user changed (the page sends no other
                      field). A key that is not in fields stays as it is.
   TEXT               {"url_label", "url_placeholder", "url_required",
-                     "submit_label", "done_text"}: words of the page
+                     "submit_label", "done_text", "update_mode_hint",
+                     "controls_hint", "dark_hint"}: words of the page
   HTML               {slot: html} for the slots url_buttons, after_url, panel
                      and details of the page
   JS                 {slot: js} for the slots apply, unavailable, kiosk, payload
@@ -107,6 +112,12 @@ TEXT = {
     "url_required": "the Home Assistant URL is required",
     "submit_label": "Save and open Home Assistant",
     "done_text": "Saved. This panel will load Home Assistant now.",
+    "update_mode_hint": "Auto installs updates in the update window. Manual only shows the update in Home Assistant. "
+                        "Install in Home Assistant works in both modes.",
+    "controls_hint": "These controls act at once, like the overlay of the panel and the Home Assistant entities. "
+                     "The times and the update settings are saved in the settings of the panel.",
+    "dark_hint": "On: pages use the dark color scheme. Home Assistant then shows its dark theme when the theme of "
+                 "your profile is \"Auto\", and the page starts dark. The browser restarts when you save a change.",
 }
 
 

@@ -15,7 +15,9 @@
 # The restart rule: after an install, the panel needs a restart if the
 # upgrade changed or added the kernel, musl, openrc or busybox, or a tsx-*
 # package or a package of the board prefix (the services and shared code of
-# the panel). With AUTO_RESTART=on
+# the panel). The check decides it from the pending packages. On a board
+# with a board hook, such a package that apk changed, added or removed
+# although the check did not list it also counts (see "Board hooks"). With AUTO_RESTART=on
 # the panel restarts right after the install. An automatic install restarts
 # only inside the window, and an install from Home Assistant also outside it.
 # A failed board step after the install (see "Board hooks") stops the restart.
@@ -60,8 +62,18 @@
 #                              an automatic update rebooted the panel)
 #   tsx-autoupdate post-update run the board step after an install again, by
 #                              hand (see "Board hooks"). It never restarts
+#   tsx-autoupdate stop-hold set OWNER REASON...
+#   tsx-autoupdate stop-hold clear OWNER
+#   tsx-autoupdate stop-hold list
+#                              a STOP hold of a program outside tsx-autoupdate
+#                              (see "STOP holds")
 #
-# Board hooks: board.sh can define two optional functions.
+# Board hooks: board.sh can define these optional functions.
+#   tsx_board_install_check  runs first (before the restart class by files and
+#                          before tsx_board_pre_update). Read only. A non-zero
+#                          status stops the install: nothing is fetched or
+#                          written (a board with A/B boot refuses a boot of
+#                          the other slot here).
 #   tsx_board_pre_update   runs before apk upgrade. A non-zero status stops
 #                          the install. Nothing has changed then.
 #   tsx_board_post_update  runs after apk upgrade and before the restart, for
@@ -81,13 +93,90 @@
 #                          started, the step did not end), "retry 1" or
 #                          "hold N". A board without the function never sets
 #                          it. A plain `apk upgrade` runs neither hook.
-#   On such a board, $RUN/restart-block ("busy" or "hold N") stops the
-#   restart of tsx-panelctl reboot (the Restart button). Optional board
+#   On such a board, $RUN/restart-block ("busy", "hold N", "hold retry 1" or
+#   "hold owed") stops the restart of tsx-panelctl reboot (the Restart button). Optional board
 #   names for the text: TSX_POST_UPDATE_STEP, tsx_board_post_update_meaning N,
 #   and tsx_board_update_status for the status.
+#   The restart decision for the hooks: before each hook call, tsx-autoupdate
+#   sets the shell variable TSX_UPDATE_RESTART to 1 when the install needs a
+#   restart (it follows a good step), else to 0. It is never exported, and a value from the
+#   environment is dropped at the start (so a board can tell an exported
+#   value, which does not count, from the decision). A board may skip its
+#   work at 0 (a board with A/B boot then arms nothing and writes no boot
+#   partition: the install is a plain apk upgrade).
+#     tsx_board_pre_update   1 when a pending package needs a restart (the
+#                            restart rule) or the board step of an earlier
+#                            install is not done ("owed", "retry 1"), else 0.
+#     tsx_board_post_update  the value of the pre hook, or 1 when apk changed,
+#                            added or removed a package that needs a restart
+#                            although the check did not list it. tsx-autoupdate compares
+#                            apk info -v before and after apk upgrade (an empty
+#                            list after it counts as such a change). The
+#                            restart then follows a good step, as for a listed
+#                            package. So the value of the post hook is never
+#                            0 when the pre hook had 1.
+#     a new try with nothing pending (see post_update_retry) and
+#     tsx-autoupdate post-update: always 1.
+#   The compare runs only on a board with a hook. A board without hooks
+#   keeps the decision of the check alone.
+#   The restart class by files (a board with a hook that sets
+#   TSX_RESTART_BY_FILES=on): before the pre hook, when the name rule gives no
+#   restart, tsx-autoupdate fetches the pending packages (apk fetch, into
+#   $STATE/fetch, removed after) and runs tsx-restart-class, which compares
+#   their file lists and install scripts with the boot path of the running
+#   system (init, OpenRC, the sysinit and boot services and the board's
+#   TSX_BOOT_PATH_SERVICES, their programs and libraries, the modules, the
+#   firmware, fstab). A match, a failed fetch or any error gives the
+#   decision 1 for the whole install. The safety net then also counts every
+#   package that apk changed but that was not pending (not inspected), and
+#   an inspected one that apk installed in another version or removed.
 #
-# One run at a time: now, the tick and post-update take a non-blocking flock
-# on $RUN/autoupdate.lock. A second run logs the skip and ends.
+# STOP holds: a program outside tsx-autoupdate (the OWNER, for example the
+# step 2 of uc-pxx, owner "step2") can stop every install and restart until a
+# person checks the panel: tsx-autoupdate stop-hold set OWNER REASON. The hold
+# is the file $STATE/holds/OWNER ("owner", "set" and "reason" lines), so it
+# stays across boots, as the field post_update does. While a file is in
+# $STATE/holds:
+#   - no install starts (now, the tick), no board step starts (also not
+#     post-update by hand: it exits 1), and nothing restarts the panel. An
+#     install that already runs when the hold is set ends as it would (its
+#     board step included), but its restart is refused;
+#   - $RUN/restart-block is "hold stop OWNER" with a line "reason TEXT", on
+#     every board, at every status write (check, refresh, boot and the others
+#     never remove it). tsx-panelctl also reads $STATE/holds itself;
+#   - the status, Home Assistant and update.state say STOP and the reason.
+# No command of tsx-autoupdate ends a STOP hold by itself: not a status, not
+# a boot, not post-update. Only tsx-autoupdate stop-hold clear OWNER (a person
+# on the console) ends it. set and clear take no lock (the owner may hold
+# $RUN/autoupdate.lock). set exits 0 only when the file is on the disk (sync)
+# and the restart block says the STOP. A STOP hold does not change the field
+# post_update: a board-step hold stays as it was, and ends as before.
+#
+# One run at a time: now, the tick, check and post-update take a non-blocking flock
+# on $RUN/autoupdate.lock (the run lock). A second run logs the skip and ends.
+# The run lock covers the part that reads and writes the state, installs,
+# runs a board step or restarts. The network part of a check (apk update)
+# comes before it, outside the run lock, so that a slow or dead network never
+# holds it (see "apk and the network").
+#
+# apk and the network: apk-tools 3 fetches the index of a repository that has
+# none in its cache at each start that opens the repositories, also for
+# `apk info -v`, and waits up to 60 s for each address of each such host. With
+# no way out (the packets are dropped), one call takes minutes. So:
+#   - apk info -v (the installed packages) runs with --no-network. Its output
+#     is the same; it never needed the network. The boot (tsx-autoupdate boot,
+#     in the init script) therefore makes no network call.
+#   - apk update runs with --no-logfile --timeout $APK_NET_TIMEOUT (seconds for each
+#     connection, and with no progress), before the run lock is taken, under
+#     $RUN/autoupdate-apk.lock: one apk update of tsx-autoupdate at a time,
+#     and none while another run holds the run lock (apk update holds the
+#     database lock of apk while it waits, so an apk upgrade would fail then).
+#     A run that finds a lock busy before its apk update logs the skip and
+#     ends; one that finds the run lock busy after it says so on stderr only
+#     (nothing is written while another program holds the run lock).
+#   - apk upgrade --simulate opens only the cache (no network, measured).
+#     The install (apk upgrade) runs only after a check in the same run that
+#     reached every Alpine repository, under the run lock, as before.
 #
 # The health check after an update reboot:
 #   - kiosk panel (/etc/init.d/kiosk): the kiosk service runs and the page
@@ -116,6 +205,7 @@
 #   TSX_AUTOUPDATE_CONF TSX_AUTOUPDATE_OVERRIDE TSX_BOOT_ID_FILE TSX_RUN_DIR TSX_STATE_DIR TSX_LOG TSX_IDLED_STATE
 #   TSX_KIOSK_CONF TSX_BUILD_ID_FILE TSX_INITD TSX_BACKLIGHT_CLASS
 #   TSX_PANEL_APP_STATE TSX_HEALTH_POLL TSX_RUNLEVELS TSX_LEDBAR_FW_PENDING
+#   TSX_APK_NET_TIMEOUT
 #
 # __in_window, __needs_reboot, __is_idle and __write_status are internal. They call the
 # matching shell function directly. The host tests use them to check that
@@ -136,12 +226,25 @@ NL='
 # board family. Without it, the prefix is tsx-$TSX_FAMILY.
 . "${TSX_BOARD_CONF:-/usr/local/lib/tsx/board.sh}"
 TSX_PKG_PREFIX=${TSX_PKG_PREFIX:-tsx-$TSX_FAMILY}
+# The restart decision that the board hooks read (see "Board hooks"): a shell
+# variable, never exported. Each hook call sets it first. A value from the
+# environment is dropped here (unset also ends its export).
+unset TSX_UPDATE_RESTART
+TSX_UPDATE_RESTART=1
+# The settings loader of tsx-base (layers: package defaults, user file, override).
+_cs=${TSX_CONF_SH:-/usr/local/lib/tsx/conf.sh}   # tsx-base. A checkout has it in base/.
+[ -r "$_cs" ] || _cs=$(dirname "$0")/../../../../base/usr/local/lib/tsx/conf.sh
+. "$_cs"
 
+# The classifier of the restart class by files (see "Board hooks"). A checkout has it in libexec/.
+RESTART_CLASS=${TSX_RESTART_CLASS:-/usr/local/libexec/tsx/tsx-restart-class}
+[ -n "${TSX_RESTART_CLASS:-}" ] || [ -x "$RESTART_CLASS" ] || RESTART_CLASS=$(dirname "$0")/../libexec/tsx/tsx-restart-class
 CONF=${TSX_AUTOUPDATE_CONF:-/etc/tsx/autoupdate.conf}
 RUN=${TSX_RUN_DIR:-/run/tsx}
 OVERRIDE=${TSX_AUTOUPDATE_OVERRIDE:-$RUN/autoupdate.conf}
 BOOT_ID_FILE=${TSX_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 STATE=${TSX_STATE_DIR:-/var/lib/tsx/autoupdate}
+HOLDS=$STATE/holds   # the STOP holds, one file for each owner (see "STOP holds")
 LOG=${TSX_LOG:-/var/log/tsx-autoupdate.log}
 IDLED_STATE=${TSX_IDLED_STATE:-/run/tsx-idled.state}
 KIOSK_CONF=${TSX_KIOSK_CONF:-/etc/kiosk.conf}
@@ -153,6 +256,8 @@ RUNLEVELS=${TSX_RUNLEVELS:-/etc/runlevels}
 # The package tsx-ledbar-fw writes this file when an upgrade brings a newer
 # image for the LED bar. The upgrade never loads the bar.
 LEDBAR_PENDING=${TSX_LEDBAR_FW_PENDING:-/data/tsx/ledbar-fw.pending}
+# The network timeout of apk update in seconds (apk's own default is 60).
+APK_NET_TIMEOUT=${TSX_APK_NET_TIMEOUT:-20}
 
 STATUS_FIELDS="installed_hash pending_count pending_list reboot_pending in_progress last_check last_install last_result health repo_warning repo_blocked running_version installed_release pending_release boot_id restart_required post_update"
 
@@ -179,8 +284,7 @@ nowhhmm() { date '+%H:%M'; }
 # ENABLED=0 is manual, REBOOT=never is AUTO_RESTART=off.
 load_conf() {
 	MODE= AUTO_RESTART= ENABLED= REBOOT= WINDOW=03:00-05:00 HEALTH_TIMEOUT=180
-	[ -r "$CONF" ] && . "$CONF"
-	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
+	tsx_conf_load autoupdate.conf "$CONF" "" "$OVERRIDE"
 	case $MODE in
 	auto|manual) ;;
 	'') case $ENABLED in 0) MODE=manual;; *) MODE=auto;; esac;;
@@ -237,6 +341,94 @@ needs_reboot() {  # needs_reboot "pkg1 pkg2 ..." -> exit 0 if any needs a reboot
 		esac
 	done
 	return 1
+}
+
+# changed_names_to VAR BEFORE AFTER: VAR gets the names of the packages
+# (one on each line) whose line "name-version-rN" of `apk info -v` is in only
+# one of the two texts: an upgraded, downgraded, new or removed package. (A
+# package that apk replaces with the same version has the same line and is
+# not in the list.)
+changed_names_to() {
+	_cn_v=$({ printf '%s\n' "$2" | sed 's/^/0 /'; printf '%s\n' "$3" | sed 's/^/1 /'; } |
+		awk 'NF == 2 { k[$2] = k[$2] $1 } END { for (l in k) if (k[l] == "0" || k[l] == "1") { n = l; sub(/-[^-]+-r[0-9]+$/, "", n); print n } }')
+	eval "$1=\$_cn_v"
+}
+
+# fetched_exactly DIR NAME=VERSION...: exit 0 when DIR holds the regular file
+# NAME-VERSION.apk (the name that apk fetch gives) of each pair and nothing
+# else. Else exit 1, and FX_WHY names the missing or the other file.
+FX_WHY=
+fetched_exactly() {
+	_fx_d=$1; shift
+	for _fx_p in "$@"; do
+		_fx_f=$_fx_d/${_fx_p%%=*}-${_fx_p#*=}.apk
+		if [ ! -f "$_fx_f" ] || [ -L "$_fx_f" ]; then FX_WHY="no ${_fx_f##*/}"; return 1; fi
+	done
+	# The extras: this loop needs globbing on (never call it under set -f).
+	for _fx_f in "$_fx_d"/* "$_fx_d"/.[!.]* "$_fx_d"/..?*; do
+		[ -e "$_fx_f" ] || [ -L "$_fx_f" ] || continue
+		_fx_ok=0
+		for _fx_p in "$@"; do
+			[ "$_fx_f" = "$_fx_d/${_fx_p%%=*}-${_fx_p#*=}.apk" ] && { _fx_ok=1; break; }
+		done
+		[ $_fx_ok = 1 ] || { FX_WHY="also ${_fx_f##*/}"; return 1; }
+	done
+	return 0
+}
+
+# rbf_want_to VAR NAME: VAR gets NAME-VERSION of the inspected pair of NAME, or nothing.
+rbf_want_to() {
+	_rw_v=
+	for _rw_p in $RBF_PAIRS; do [ "${_rw_p%%=*}" = "$2" ] && _rw_v="$2-${_rw_p#*=}"; done
+	eval "$1=\$_rw_v"
+}
+
+# restart_by_files PENDING_LIST: the restart class by files (see "Board
+# hooks"). PENDING_LIST is the field pending_list ("name (old -> new); ...").
+# It sets RBF to 1 (a package of the restart class, or any failure) or 0, and
+# RBF_NAMES to the inspected names. The fetch writes only $STATE/fetch.
+RBF=1 RBF_NAMES=
+RBF_PAIRS=
+restart_by_files() {
+	RBF=1
+	pairs=$(printf '%s\n' "$1" | tr ';' '\n' | sed -n 's/^ *\([^ ]*\) (.* -> \([^)]*\)) *$/\1=\2/p')
+	RBF_NAMES=$(printf '%s\n' "$pairs" | sed 's/=.*//')
+	RBF_PAIRS=$pairs
+	[ -n "$pairs" ] || { log "restart class by files: no pending list: decision 1"; return 0; }
+	if [ ! -x "$RESTART_CLASS" ]; then
+		log "restart class by files: no $RESTART_CLASS: decision 1"
+		return 0
+	fi
+	# First the installed versions (no download): the decision 1 needs no fetch.
+	# The exit status is the decision: 10 = not by the installed files.
+	# shellcheck disable=SC2086
+	out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" owned $RBF_NAMES 2>&1 8>&- 9>&-); orc=$?
+	printf '%s\n' "$out" | sed 's/^/restart class by files: /' >>"$LOG"
+	if [ $orc -ne 10 ]; then
+		log "restart class by files: the installed files decide (rc=$orc): decision 1"
+		return 0
+	fi
+	fd=$STATE/fetch
+	rm -rf "$fd"; mkdir -p "$fd" || { log "restart class by files: cannot make $fd: decision 1"; return 0; }
+	# By name: apk-tools 3 fetches no NAME=VERSION ("unable to select
+	# package"). apk fetch takes the best version of the repositories, so the
+	# folder must then hold exactly NAME-VERSION.apk of each pending version.
+	# shellcheck disable=SC2086
+	apk fetch --no-logfile --timeout "$APK_NET_TIMEOUT" ${APK_FORCE:-} -o "$fd" $RBF_NAMES >>"$LOG" 2>&1 8>&- 9>&-; frc=$?
+	# shellcheck disable=SC2086
+	if [ $frc -ne 0 ]; then
+		log "restart class by files: apk fetch FAILED rc=$frc: decision 1"
+	elif ! fetched_exactly "$fd" $pairs; then
+		log "restart class by files: the fetched files are not the pending versions ($FX_WHY): decision 1"
+	else
+		# shellcheck disable=SC2086
+		out=$("$RESTART_CLASS" --service "${TSX_BOOT_PATH_SERVICES:-}" decide "$fd" $pairs 2>&1 8>&- 9>&-); drc=$?
+		printf '%s\n' "$out" | sed 's/^/restart class by files: /' >>"$LOG"
+		[ $drc -eq 10 ] && RBF=0
+		log "restart class by files: decision $RBF (rc=$drc)"
+	fi
+	rm -rf "$fd"
+	return 0
 }
 
 # ---- status file (flat key/value. Both JSON files are generated from it) --
@@ -303,6 +495,56 @@ esc_nl_to() {
 
 # md_list "a (x -> y); b (x -> y)": a Markdown list, one package on each line.
 md_list() { printf '%s\n' "$1" | tr ';' '\n' | sed 's/^ *//; s/ *$//; /^$/d; s/^/- /'; }
+
+# ---- STOP holds (see "STOP holds" at the top) -----------------------------
+
+# valid_owner NAME: 1 to 32 of a-z, 0-9 and -, not starting with -.
+valid_owner() {
+	case $1 in ''|-*|*[!a-z0-9-]*) return 1;; esac
+	[ ${#1} -le 32 ]
+}
+
+# stop_hold_read: is a STOP hold set? SH_N gets the number of holds, SH_ALL
+# their owners, and SH_OWNER, SH_SET and SH_REASON the values of the first
+# one (in the order of the file names). SH_CLEAR is the command that ends the
+# first one. Every entry of $HOLDS counts, also one with a bad name, no
+# readable reason or one that is not a regular file, so a damaged entry still
+# stops (only the temporary file of a write, .NAME, does not). Only a regular
+# file is read (a FIFO would block the read). Built-ins only.
+stop_hold_read() {
+	SH_N=0 SH_ALL= SH_OWNER= SH_SET= SH_REASON= SH_CLEAR=
+	if [ -e "$HOLDS" ] && [ ! -d "$HOLDS" ]; then
+		SH_N=1 SH_ALL=unknown SH_OWNER=unknown SH_REASON="$HOLDS is not a folder"
+		SH_CLEAR="remove $HOLDS by hand"
+		return 0
+	fi
+	for _sh_f in "$HOLDS"/*; do
+		[ -e "$_sh_f" ] || [ -L "$_sh_f" ] || continue
+		_sh_o=${_sh_f##*/}
+		valid_owner "$_sh_o" || _sh_o=unknown
+		SH_N=$((SH_N + 1)); SH_ALL="${SH_ALL:+$SH_ALL }$_sh_o"
+		[ "$SH_N" = 1 ] || continue
+		SH_OWNER=$_sh_o
+		if [ "$_sh_o" = unknown ]; then
+			SH_CLEAR="tsx-autoupdate stop-hold clear NAME (NAME as tsx-autoupdate stop-hold list shows it)"
+		else
+			SH_CLEAR="tsx-autoupdate stop-hold clear $_sh_o"
+		fi
+		if [ -f "$_sh_f" ]; then
+			fget SH_SET "$_sh_f" set; fget SH_REASON "$_sh_f" reason
+		fi
+		[ -n "$SH_REASON" ] || SH_REASON="(no reason in $_sh_f)"
+	done
+	[ "$SH_N" -gt 0 ]
+}
+
+# one_line_to VAR TEXT: VAR gets TEXT on one line (each control character a
+# space, each byte outside printable ASCII a ?, so the cut cannot split a
+# character), at most 200 characters.
+one_line_to() {
+	_ol_v=$(printf '%s' "$2" | tr '\000-\037\177' ' ' | tr -c ' -~' '?' | cut -c1-200)
+	eval "$1=\$_ol_v"
+}
 
 # compute_view: what Home Assistant shows. It sets V_INSTALLED (the running
 # release), V_LATEST, V_TITLE, V_SUMMARY (Markdown: HA shows it as the release
@@ -393,6 +635,20 @@ compute_view() {
 			V_LATEST="$inst (not finished)"
 		fi
 	fi
+	# A STOP hold (see "STOP holds") wins over every text above: nothing
+	# installs and nothing may ask for a restart.
+	if stop_hold_read; then
+		V_RESTART=0
+		V_TITLE="STOP: check the panel"
+		paras="STOP ($SH_OWNER): $SH_REASON${nl}${nl}Keep the panel powered. Do not restart it and do not switch it off. Nothing installs and nothing restarts the panel while the STOP holds.${nl}${nl}A person must check the panel first: tsx-autoupdate status. Only a person ends the STOP: $SH_CLEAR."
+		[ "$SH_N" -gt 1 ] && paras="$paras${nl}${nl}STOP holds: $SH_ALL."
+		[ -n "$pu" ] && paras="$paras${nl}${nl}The board step after an install is not done either ($pu)."
+		if [ "$pcount" -gt 0 ] 2>/dev/null; then
+			paras="$paras${nl}${nl}Pending, not installed while the STOP holds:${nl}${nl}$(md_list "$plist")"
+		else
+			V_LATEST="$inst (stopped)"
+		fi
+	fi
 	fget rw "$f" repo_warning
 	[ -n "$rw" ] && paras="${paras:+$paras$nl$nl}WARNING: $rw"
 	[ -n "$paras" ] || paras="up to date"
@@ -407,17 +663,53 @@ write_ha_json() { compute_view; write_ha_json_body; }
 write_status() { compute_view; write_update_json_body; write_ha_json_body; write_restart_block; }
 
 # write_restart_block: $RUN/restart-block tells tsx-panelctl that a restart
-# from Home Assistant or the panel must wait. "busy" while an install with the
-# board step runs (tsx-panelctl also checks that a run holds the lock), "hold
-# N" while a failed board step waits for a person. Only a board with
-# tsx_board_post_update writes the file: on the other boards there is none.
+# from Home Assistant or the panel must wait. "hold stop OWNER" (and a line
+# "reason TEXT") while a STOP hold is set, on every board. "busy" while an
+# install with the board step runs (tsx-panelctl also checks that a run holds
+# the lock), "hold N" while a failed board step waits for a person, and
+# "hold retry 1" or "hold owed" while the board step is not done and the
+# next install runs it again (owner 2026-11-20: no restart before it is done;
+# also during the install itself, after the field is "owed"). Without a
+# STOP hold, only a board with tsx_board_post_update writes the file: on the
+# other boards there is none.
+#
+# The look at the holds and the write of the file are one step under the
+# blocking flock $RUN/restart-block.lock (fd 7, not $RUN/autoupdate.lock). So a
+# status write that read "no STOP hold" cannot remove the file after
+# stop-hold set wrote it. A panel without flock writes without the lock.
 write_restart_block() {
-	have_post_hook || return 0
+	mkdir_once "$RUN"
+	if command -v flock >/dev/null 2>&1; then
+		{ flock -x 7; write_restart_block_now; } 7>>"$RUN/restart-block.lock"
+	else
+		write_restart_block_now
+	fi
+	return 0
+}
+write_restart_block_now() {
+	if stop_hold_read; then
+		printf 'hold stop %s\nreason %s\n' "$SH_OWNER" "$SH_REASON" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
+		return 0
+	fi
+	if ! have_post_hook; then
+		# Only a STOP hold writes the file on this board: remove the one that a
+		# cleared STOP hold left.
+		rb_l=; [ -r "$RUN/restart-block" ] && read -r rb_l < "$RUN/restart-block"
+		case $rb_l in "hold stop "*) rm -f "$RUN/restart-block";; esac
+		return 0
+	fi
 	fget rb_pu "$STATE/fields" post_update; fget rb_ip "$STATE/fields" in_progress
 	case $rb_pu in
 	hold*) printf '%s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block";;
 	*)
-		if [ "$rb_ip" = 1 ]; then printf 'busy\n' > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
+		if [ -n "$rb_pu" ]; then
+			# "owed" or "retry 1": the step is not done, so a restart may boot a
+			# state that the step did not prepare (slot A not armed). Every
+			# tsx-panelctl blocks a first line "hold ...". Also while an install
+			# runs (in_progress), and also when a run that died left in_progress:
+			# "busy" alone counts only while a run holds the lock.
+			printf 'hold %s\n' "$rb_pu" > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
+		elif [ "$rb_ip" = 1 ]; then printf 'busy\n' > "$RUN/restart-block.$$" && mv "$RUN/restart-block.$$" "$RUN/restart-block"
 		else rm -f "$RUN/restart-block"; fi;;
 	esac
 	return 0
@@ -556,9 +848,9 @@ release_pkg_to() {
 release_pkg() { release_pkg_to _rp_out "$1"; echo "$_rp_out"; }
 
 # installed_release_to VAR [APK_INFO_TEXT]: VAR gets the installed release.
-# Without the text, it runs apk info -v.
+# Without the text, it runs apk info -v (no network).
 installed_release_to() {
-	if [ $# -ge 2 ]; then _ir_iv=$2; else _ir_iv=$(apk info -v 2>/dev/null); fi
+	if [ $# -ge 2 ]; then _ir_iv=$2; else _ir_iv=$(apk info -v --no-network 2>/dev/null); fi
 	release_pkg_to _ir_p "$_ir_iv"
 	pkg_version_to _ir_v "$_ir_p" "$_ir_iv"
 	eval "$1=\${_ir_v:-unknown}"
@@ -592,6 +884,7 @@ ensure_boot() {
 	# run survives a boot. Only a board with the post-update hook gets this,
 	# so the other boards stay as they were.
 	if have_post_hook; then
+		rm -rf "$STATE/fetch"
 		set_fields "$f" in_progress=0
 		fget eb_pu "$f" post_update
 		[ -z "$eb_pu" ] || log "boot: the board step after the last install is not done ($eb_pu)"
@@ -605,7 +898,7 @@ ensure_boot() {
 installed_hash_to() {
 	read_all bid "$BUILD_ID_FILE"
 	if [ $# -lt 2 ]; then
-		h=$(apk info -v 2>/dev/null | sort | sha256sum 2>/dev/null | cut -c1-12)
+		h=$(apk info -v --no-network 2>/dev/null | sort | sha256sum 2>/dev/null | cut -c1-12)
 	elif [ -n "$2" ]; then
 		h=$(printf '%s\n' "$2" | sort | sha256sum 2>/dev/null | cut -c1-12)
 	else
@@ -645,12 +938,27 @@ pending_packages() {
 
 # ---- the daily check + install ---------------------------------------------
 
+# fetch_indexes: the network part of a check, apk update with the timeout. It
+# runs before the run lock (fetch_first) and writes only the index cache of
+# apk: not the state and not a log (a program that takes the run lock while
+# apk update waits, such as step 2 of uc-pxx, may copy /var/log; --no-logfile
+# keeps apk from writing /var/log/apk.log). It sets UPD
+# (its output), UPD_RC and FETCHED=1; do_check logs them under the run lock.
+# The lock descriptors do not reach apk.
+FETCHED=0 UPD= UPD_RC=0
+fetch_indexes() {
+	UPD=$(apk update --no-logfile --timeout "$APK_NET_TIMEOUT" 2>&1 8>&- 9>&-); UPD_RC=$?
+	FETCHED=1
+}
+
 do_check() {
 	mkdir_once "$RUN"; mkdir_once "$STATE"
 	ensure_boot
+	[ "$FETCHED" = 1 ] || fetch_indexes
 	log "apk update"
-	upd=$(apk update 2>&1) || log "WARNING: apk update reported errors"
-	printf '%s\n' "$upd" >>"$LOG"
+	[ "$UPD_RC" = 0 ] || log "WARNING: apk update reported errors"
+	printf '%s\n' "$UPD" >>"$LOG"
+	upd=$UPD
 	classify_repos "$upd"
 	[ -n "$REPO_WARNING" ] && log "WARNING: $REPO_WARNING"
 	sim=$(apk upgrade --simulate $APK_FORCE 2>>"$LOG")
@@ -663,7 +971,7 @@ do_check() {
 		needs_reboot "$names" && rb=1
 	fi
 
-	iv=$(apk info -v 2>/dev/null)
+	iv=$(apk info -v --no-network 2>/dev/null)
 	release_pkg_to rpkg "$iv"
 	pkg_version_to irel "$rpkg" "$iv"; [ -n "$irel" ] || irel=unknown
 	prel= plist=
@@ -688,8 +996,13 @@ do_check() {
 
 # do_restart: restart the panel. The marker tells the health check after the
 # boot that an update restarted the panel, and if the panel app had Home
-# Assistant.
+# Assistant. A STOP hold refuses the restart (also one that was set while the
+# install ran).
 do_restart() {
+	if stop_hold_read; then
+		log "restart refused: STOP hold of $SH_OWNER ($SH_REASON). A person must check the panel, then run $SH_CLEAR"
+		return 1
+	fi
 	mkdir_once "$STATE"
 	fget app_ha "$APP_STATE" ha
 	printf 'panel_app_ha %s\n' "$app_ha" > "$STATE/reboot-marker"
@@ -699,6 +1012,8 @@ do_restart() {
 
 # have_post_hook: the board file defines tsx_board_post_update.
 have_post_hook() { command -v tsx_board_post_update >/dev/null 2>&1; }
+# have_pre_hook: the board file defines tsx_board_pre_update.
+have_pre_hook() { command -v tsx_board_pre_update >/dev/null 2>&1; }
 
 # post_update_run [show]: run the board hook tsx_board_post_update once. The
 # hook may write a boot partition, so the terminal signals are ignored while
@@ -773,6 +1088,8 @@ post_update_retry() {
 	fget pr_pu "$f" post_update
 	log "install: the board step after the last install is not done ($pr_pu): running it again ($1)"
 	set_fields "$f" in_progress=1; write_status
+	# The restart follows a good step (see "Board hooks"): the full step.
+	TSX_UPDATE_RESTART=1
 	if post_update_run; then
 		set_fields "$f" in_progress=0 restart_required=1 last_install="$(date '+%Y-%m-%dT%H:%M:%S')" last_result=ok
 		write_status
@@ -791,6 +1108,11 @@ do_install() {
 	f=$STATE/fields
 	fget pcount "$f" pending_count; [ -n "$pcount" ] || pcount=0
 	fget need_rb "$f" reboot_pending  # the writers below reuse rb
+	# A STOP hold stops every install and restart (see "STOP holds").
+	if stop_hold_read; then
+		log "install: STOPPED, STOP hold of $SH_OWNER ($SH_REASON). Nothing installs and nothing restarts until a person runs $SH_CLEAR"
+		return 0
+	fi
 	# A failed board step that needs a person stops every install and restart.
 	fget di_pu "$f" post_update
 	case $di_pu in
@@ -819,11 +1141,41 @@ do_install() {
 		log "install: not installing: $di_rw"
 		return 0
 	fi
+	# The restart decision for the board hooks (see "Board hooks"): a restart
+	# follows when a pending package needs one, or when the board step of an
+	# earlier install is not done (a good step then sets "restart required").
+	hooks=0
+	{ have_pre_hook || have_post_hook; } && hooks=1
+	# The read-only check of the board comes before anything is fetched.
+	if command -v tsx_board_install_check >/dev/null 2>&1; then
+		tsx_board_install_check >>"$LOG" 2>&1 8>&-; crc=$?
+		if [ $crc -ne 0 ]; then
+			log "install: ABORTED, tsx_board_install_check failed rc=$crc. Nothing was fetched or changed"
+			set_fields "$f" last_result="install check rc=$crc"; write_status
+			return 0
+		fi
+	fi
+	# If only the repositories of this project are unavailable, install what the others offer.
+	[ -n "$di_rw" ] && APK_FORCE=--force-missing-repositories
+	# The restart class by files (only a board with a hook that opts in): the
+	# pending packages that the name rule does not count are inspected.
+	byfiles=0 RBF_NAMES=
+	RBF_PAIRS=
+	if [ $hooks = 1 ] && [ "${TSX_RESTART_BY_FILES:-off}" = on ]; then
+		byfiles=1
+		if [ "$need_rb" != 1 ] && [ -z "$di_pu" ]; then
+			fget di_pl "$f" pending_list
+			restart_by_files "$di_pl"
+			[ "$RBF" = 1 ] && need_rb=1
+		fi
+	fi
+	hk_rb=0; [ "$need_rb" = 1 ] && hk_rb=1; [ -n "$di_pu" ] && hk_rb=1
 	# The board hook runs before the first change. A board with A/B boot arms
-	# its boot slot here, so that a bad upgrade falls back. A hook that fails
-	# stops the install. Nothing has changed then.
-	if command -v tsx_board_pre_update >/dev/null 2>&1; then
-		log "running tsx_board_pre_update"
+	# its boot slot here when a restart follows, so that a bad upgrade falls
+	# back. A hook that fails stops the install. Nothing has changed then.
+	if have_pre_hook; then
+		log "running tsx_board_pre_update (restart decision $hk_rb)"
+		TSX_UPDATE_RESTART=$hk_rb
 		tsx_board_pre_update >>"$LOG" 2>&1 8>&-; hrc=$?
 		if [ $hrc -ne 0 ]; then
 			log "install: ABORTED, tsx_board_pre_update failed rc=$hrc. Nothing was changed"
@@ -831,19 +1183,63 @@ do_install() {
 			return 0
 		fi
 	fi
-	# If only the repositories of this project are unavailable, install what the others offer.
-	[ -n "$di_rw" ] && APK_FORCE=--force-missing-repositories
+	# The installed packages before the upgrade, for the compare after it
+	# (only on a board with a hook).
+	iv0=
+	[ $hooks = 1 ] && iv0=$(apk info -v --no-network 2>/dev/null)
 	# "owed" until the board step after apk upgrade ends, also across a power loss.
 	have_post_hook && set_fields "$f" post_update=owed
 	set_fields "$f" in_progress=1; write_status
 	log "installing ($how, pending=$pcount restart_needed=$need_rb)"
 	apk upgrade ${APK_FORCE:-} >>"$LOG" 2>&1 8>&-; rc=$?
 	[ $rc -eq 0 ] || log "apk upgrade FAILED rc=$rc"
+	iv=$(apk info -v --no-network 2>/dev/null)
+	# The safety net (only on a board with a hook): apk may change, add or
+	# remove a package that needs a restart although the check did not list it (an
+	# index that changed between the check and the upgrade). Then the restart
+	# follows too, and the board step before it gets the decision 1 (a board
+	# with A/B boot arms its slot then, before any restart). An empty list
+	# after the upgrade counts as such a change.
+	act_rb=0
+	if [ $hooks = 1 ]; then
+		if [ -z "$iv" ]; then
+			act_rb=1
+			log "install: apk info -v after the upgrade printed nothing: counted as a change that needs a restart"
+		else
+			changed_names_to chg "$iv0" "$iv"
+			if [ "$need_rb" != 1 ] && needs_reboot "$chg"; then
+				act_rb=1
+				log "install: apk changed a package that needs a restart, although the check listed none: restart decision 1 ($(printf '%s\n' "$chg" | tr '\n' ' '))"
+			elif [ "$need_rb" != 1 ] && [ $byfiles = 1 ]; then
+				# By files: a changed package that the rule did not inspect counts, and so
+				# does an inspected one in another version than the one it inspected (an
+				# index that changed after the fetch).
+				for n in $chg; do
+					case "$NL$RBF_NAMES$NL" in
+					*"$NL$n$NL"*)
+						rbf_want_to rbf_w "$n"
+						if [ -n "$rbf_w" ]; then case "$NL$iv$NL" in *"$NL$rbf_w$NL"*) continue;; esac; fi
+						act_rb=1
+						log "install: apk installed $n in another version than the restart class by files inspected (${rbf_w:-none}): restart decision 1"
+						break;;
+					esac
+					act_rb=1
+					log "install: apk changed $n, which the restart class by files did not inspect: restart decision 1"
+					break
+				done
+			fi
+		fi
+	fi
 	# The board step after the install. It runs also after a failed apk
 	# upgrade, because a part of the packages may be installed.
 	prc=0
-	if have_post_hook; then post_update_run || prc=1; fi
-	iv=$(apk info -v 2>/dev/null)
+	if have_post_hook; then
+		TSX_UPDATE_RESTART=$hk_rb; [ $act_rb = 1 ] && TSX_UPDATE_RESTART=1
+		log "board step: restart decision $TSX_UPDATE_RESTART"
+		post_update_run || prc=1
+	fi
+	# The packages need a restart: the pending list (the check), or the compare.
+	[ $act_rb = 1 ] && need_rb=1
 	installed_hash_to ihash "$iv"
 	# A good board step after an earlier step that did not finish ("owed",
 	# "retry 1") may have changed the boot partition: the new state starts
@@ -876,6 +1272,10 @@ do_install() {
 do_tick() {
 	load_conf
 	do_check
+	if stop_hold_read; then
+		log "STOP hold of $SH_OWNER ($SH_REASON): not installing, not restarting"
+		return 0
+	fi
 	if [ "$MODE" != auto ]; then
 		log "manual mode: not installing (install from Home Assistant, or run tsx-autoupdate now)"
 		return 0
@@ -911,6 +1311,12 @@ cmd_post_update_run() { mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; cmd
 # a hold, or after a plain apk upgrade). It never restarts the panel.
 cmd_post_update() {
 	f=$STATE/fields
+	# A STOP hold: the step does not run (it may write the boot state).
+	if stop_hold_read; then
+		log "post-update: refused, STOP hold of $SH_OWNER ($SH_REASON)"
+		echo "tsx-autoupdate: a STOP hold of $SH_OWNER is set ($SH_REASON). The board step does not run. Keep the panel powered and do not restart it. A person checks the panel first, then runs $SH_CLEAR." >&2
+		return 1
+	fi
 	if ! have_post_hook; then
 		set_fields "$f" post_update=; write_status
 		echo "tsx-autoupdate: this board has no step after an install (no tsx_board_post_update)"
@@ -919,6 +1325,8 @@ cmd_post_update() {
 	fget cp_pu "$f" post_update
 	log "post-update: started by hand (state before: ${cp_pu:-none})"
 	set_fields "$f" in_progress=1; write_status
+	# A good step sets "restart required" (see "Board hooks"): the full step.
+	TSX_UPDATE_RESTART=1
 	if post_update_run show; then
 		# The step armed the boot state for the next boot (a good step only
 		# ends this way), so a restart finishes it: "restart required".
@@ -945,6 +1353,11 @@ cmd_post_update() {
 
 cmd_status() {
 	f=$STATE/fields
+	if stop_hold_read; then
+		echo "STOP hold:      $SH_OWNER, set ${SH_SET:-at an unknown time}: $SH_REASON"
+		echo "                Keep the panel powered, do not restart it. Nothing installs. Only a person ends it: $SH_CLEAR"
+		[ "$SH_N" -gt 1 ] && echo "                STOP holds: $SH_ALL (tsx-autoupdate stop-hold list)"
+	fi
 	if [ ! -r "$f" ]; then echo "tsx-autoupdate: no status yet (has it run since boot?)"; return 1; fi
 	compute_view
 	echo "mode:           $MODE (automatic restart $AUTO_RESTART)"
@@ -987,6 +1400,81 @@ cmd_status() {
 		echo "LED bar image:  newer image waiting (${lo:-?} -> ${ln:-?}). Run tsx-ledbar-fw-install to load it."
 	fi
 	return 0
+}
+
+# cmd_stop_hold set OWNER REASON... | clear OWNER | list (see "STOP holds").
+# set: 0 = the hold file is on the disk and the restart block says the STOP;
+# 1 = not done (the message says what is in place); 2 = usage. clear: 0 = the
+# hold of OWNER is gone; 1 = OWNER had none. list: 0 = at least one hold, 1 =
+# none. One line for each hold: "stop-hold OWNER set TIME reason TEXT".
+cmd_stop_hold() {
+	mkdir_once "$RUN"
+	case "${1:-}" in
+	set)
+		[ $# -ge 3 ] || { echo "usage: tsx-autoupdate stop-hold set OWNER REASON..." >&2; return 2; }
+		sh_o=$2; shift 2
+		valid_owner "$sh_o" || { echo "tsx-autoupdate: stop-hold: the owner '$sh_o' is not 1 to 32 of a-z, 0-9 and - (not first)" >&2; return 2; }
+		one_line_to sh_r "$*"
+		case $sh_r in *[!\ ]*) ;; *) echo "tsx-autoupdate: stop-hold: the reason is empty" >&2; return 2;; esac
+		if [ ! -d "$HOLDS" ]; then
+			if ! { mkdir -p "$HOLDS" 2>/dev/null && [ -d "$HOLDS" ]; }; then
+				echo "tsx-autoupdate: stop-hold: cannot make $HOLDS: the STOP hold is NOT set" >&2; return 1
+			fi
+			sync "$STATE" 2>/dev/null || sync   # the new folder entry
+		fi
+		sh_t="$HOLDS/.$sh_o.$$"
+		# The file reaches the disk before the rename, and the rename before
+		# the status says it (sync FILE: fsync; a sync without FILE as the
+		# fallback).
+		if ! { printf 'owner %s\nset %s\nreason %s\n' "$sh_o" "$(now_iso)" "$sh_r" > "$sh_t" && { sync "$sh_t" 2>/dev/null || sync; } && mv -f "$sh_t" "$HOLDS/$sh_o"; }; then
+			rm -f "$sh_t"
+			echo "tsx-autoupdate: stop-hold: cannot write $HOLDS/$sh_o: the STOP hold is NOT set" >&2; return 1
+		fi
+		sync "$HOLDS" 2>/dev/null || sync
+		fget sh_c "$HOLDS/$sh_o" reason
+		if [ "$sh_c" != "$sh_r" ]; then
+			echo "tsx-autoupdate: stop-hold: $HOLDS/$sh_o reads back wrong: the STOP hold may not be set" >&2; return 1
+		fi
+		log "stop-hold: set by $sh_o: $sh_r"
+		write_status
+		rb_l=; [ -r "$RUN/restart-block" ] && read -r rb_l < "$RUN/restart-block"
+		case $rb_l in
+		"hold stop "*) ;;
+		*) echo "tsx-autoupdate: stop-hold: the hold of $sh_o is set ($HOLDS/$sh_o), but $RUN/restart-block does not say it" >&2; return 1;;
+		esac
+		echo "tsx-autoupdate: STOP hold of $sh_o set: $sh_r"
+		return 0;;
+	clear)
+		[ $# = 2 ] || { echo "usage: tsx-autoupdate stop-hold clear OWNER" >&2; return 2; }
+		sh_o=$2
+		case $sh_o in ''|.*|*/*) echo "tsx-autoupdate: stop-hold: '$sh_o' is not a name of $HOLDS" >&2; return 2;; esac
+		if [ ! -e "$HOLDS/$sh_o" ] && [ ! -L "$HOLDS/$sh_o" ]; then
+			echo "tsx-autoupdate: stop-hold: $sh_o has no STOP hold" >&2
+			stop_hold_read && echo "tsx-autoupdate: STOP holds: $SH_ALL" >&2
+			return 1
+		fi
+		sh_c=; [ -f "$HOLDS/$sh_o" ] && fget sh_c "$HOLDS/$sh_o" reason
+		rm -f "$HOLDS/$sh_o" || { echo "tsx-autoupdate: stop-hold: cannot remove $HOLDS/$sh_o" >&2; return 1; }
+		sync "$HOLDS" 2>/dev/null || sync
+		log "stop-hold: the STOP hold of $sh_o cleared by hand (it was: ${sh_c:-no reason})"
+		write_status
+		echo "tsx-autoupdate: the STOP hold of $sh_o is cleared (it was: ${sh_c:-no reason})."
+		if stop_hold_read; then echo "tsx-autoupdate: STOP holds still set: $SH_ALL"; fi
+		return 0;;
+	list)
+		[ $# = 1 ] || { echo "usage: tsx-autoupdate stop-hold list" >&2; return 2; }
+		if [ -e "$HOLDS" ] && [ ! -d "$HOLDS" ]; then echo "stop-hold unknown set - reason $HOLDS is not a folder"; return 0; fi
+		sh_n=0
+		for sh_f in "$HOLDS"/*; do
+			[ -e "$sh_f" ] || [ -L "$sh_f" ] || continue
+			sh_n=$((sh_n + 1))
+			sh_s= sh_c=; [ -f "$sh_f" ] && { fget sh_s "$sh_f" set; fget sh_c "$sh_f" reason; }
+			echo "stop-hold ${sh_f##*/} set ${sh_s:--} reason ${sh_c:-(none)}"
+		done
+		[ $sh_n -gt 0 ] || { echo "no STOP hold"; return 1; }
+		return 0;;
+	*) echo "usage: tsx-autoupdate stop-hold set OWNER REASON... | clear OWNER | list" >&2; return 2;;
+	esac
 }
 
 # app_problem NEED_HA: what is wrong with the panel app, or nothing.
@@ -1042,10 +1530,9 @@ cmd_healthcheck() {
 	if [ "$has_kiosk" = 1 ] && command -v rc-service >/dev/null 2>&1; then
 		rc-service kiosk status >/dev/null 2>&1 || { ok=0; msg="kiosk service not running"; }
 	fi
-	url=; [ -r "$KIOSK_CONF" ] && . "$KIOSK_CONF" 2>/dev/null
 	# The KIOSK_URL override of panel.conf (`tsx-config apply`) wins, with the
 	# same precedence as in kiosk-session -- see the header of tsx-config
-	[ -r "$RUN/kiosk.conf" ] && . "$RUN/kiosk.conf" 2>/dev/null
+	url=; tsx_conf_load kiosk.conf "$KIOSK_CONF" "" "$RUN/kiosk.conf" 2>/dev/null
 	url=${KIOSK_URL:-$url}
 	[ "$has_kiosk" = 1 ] || url=
 	if [ -n "$url" ] && command -v curl >/dev/null 2>&1; then
@@ -1067,24 +1554,65 @@ cmd_healthcheck() {
 	log "post-update health check: $health"
 }
 
-# run_locked CMD...: one run of "now", the tick and "post-update" at a time.
+# skip_busy NAME LOCK: log that NAME does not run because another run holds
+# LOCK. The status of run_locked: 0, for post-update 1. After an apk update of
+# fetch_first (FETCHED=1) the run lock is another program's now: the text goes
+# only to stderr, no log write (see fetch_indexes).
+skip_busy() {
+	[ "$FETCHED" = 1 ] || log "another tsx-autoupdate run is active ($2): $1 skipped"
+	echo "tsx-autoupdate: another run is active ($2). Try again later." >&2
+	[ "$1" = post-update ] && return 1
+	return 0
+}
+
+# run_locked NAME CMD...: one run of "now", the tick, "check" and "post-update" at a time.
 # A non-blocking flock on $RUN/autoupdate.lock (fd 8). A second run does not
 # wait: it logs the skip and ends (status 0, for post-update 1). The programs
 # that the run starts (apk, the board hooks) get the descriptor closed, so a
-# program that stays behind cannot keep the lock. A panel without flock runs
-# without the lock.
+# program that stays behind cannot keep the lock. Once it holds the run lock,
+# it lets the apk lock of fetch_first go (fd 9), so the run's programs never
+# get that one. A panel without flock runs without the lock.
 run_locked() {
 	mkdir_once "$RUN"
 	if command -v flock >/dev/null 2>&1 && exec 8>>"$RUN/autoupdate.lock"; then
 		if ! flock -n 8; then
-			log "another tsx-autoupdate run is active ($RUN/autoupdate.lock): $1 skipped"
-			echo "tsx-autoupdate: another run is active ($RUN/autoupdate.lock). Try again later." >&2
-			[ "$1" = post-update ] && return 1
-			return 0
+			exec 9>&-
+			skip_busy "$1" "$RUN/autoupdate.lock"
+			return
 		fi
 	fi
+	exec 9>&-
 	shift
 	"$@"
+}
+
+# fetch_first NAME: the network part of the check of NAME (fetch_indexes),
+# before the run lock (see "apk and the network"). It takes the apk lock
+# $RUN/autoupdate-apk.lock (fd 9, non-blocking) and looks that no other run
+# holds the run lock now (fd 8, taken and let go at once): an install, a board
+# step or a program such as step 2 of uc-pxx. If either is busy, it logs the
+# skip and returns 1: NAME does not run. While apk update waits for the
+# network, the run lock is free. The apk lock stays held until run_locked
+# holds the run lock (or the run ends), so a second run cannot start apk
+# update while this run installs. A panel without flock fetches without the
+# locks.
+fetch_first() {
+	mkdir_once "$RUN"
+	if command -v flock >/dev/null 2>&1 && exec 9>>"$RUN/autoupdate-apk.lock" && exec 8>>"$RUN/autoupdate.lock"; then
+		if ! flock -n 9; then
+			exec 8>&- 9>&-
+			skip_busy "$1" "$RUN/autoupdate-apk.lock"
+			return 1
+		fi
+		if ! flock -n 8; then
+			exec 8>&- 9>&-
+			skip_busy "$1" "$RUN/autoupdate.lock"
+			return 1
+		fi
+		exec 8>&-
+	fi
+	fetch_indexes
+	return 0
 }
 
 main() {
@@ -1093,8 +1621,8 @@ main() {
 	__needs_reboot) shift; needs_reboot "$@";;
 	__is_idle) is_idle;;
 	__write_status) load_conf; write_status;;
-	now) load_conf; run_locked now cmd_now;;
-	check) load_conf; do_check;;
+	now) load_conf; if fetch_first now; then run_locked now cmd_now; fi;;
+	check) load_conf; if fetch_first check; then run_locked check do_check; fi;;
 	refresh) load_conf; mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; write_status;;
 	boot) load_conf; mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; write_status;;
 	get) load_conf
@@ -1106,8 +1634,9 @@ main() {
 	status) load_conf; cmd_status;;
 	healthcheck) load_conf; cmd_healthcheck;;
 	post-update) load_conf; run_locked post-update cmd_post_update_run;;
-	''|cron) run_locked tick do_tick;;
-	*) echo "usage: tsx-autoupdate [now|check|refresh|boot|get NAME|status|healthcheck|post-update]" >&2; return 2;;
+	stop-hold) shift; load_conf; cmd_stop_hold "$@";;
+	''|cron) if fetch_first tick; then run_locked tick do_tick; fi;;
+	*) echo "usage: tsx-autoupdate [now|check|refresh|boot|get NAME|status|healthcheck|post-update|stop-hold set OWNER REASON...|stop-hold clear OWNER|stop-hold list]" >&2; return 2;;
 	esac
 }
 main "$@"

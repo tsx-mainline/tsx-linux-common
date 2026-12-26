@@ -15,7 +15,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/paths.sh"
 SESSION=$(P usr/local/bin/kiosk-session)
-DEFAULTS=$(P etc/kiosk.conf)
+DEFAULTS=$(P usr/local/share/tsx/defaults/kiosk.conf)
 REVEAL=$(P usr/local/bin/tsx-kiosk-reveal)
 T=$(mktemp -d); PIDS=
 trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; rm -rf "$T"' EXIT

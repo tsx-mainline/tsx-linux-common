@@ -386,6 +386,20 @@ grep -qx 'PROXY="on"' "$FX/run/tsx/bt.conf" && [ "$(btl restart)" = $((s1 + 1)) 
 	|| bad "empty BT_PROXY, board default on: $(cat "$FX/run/tsx/bt.conf"), $(btl restart) restarts (was $s1)"
 set_ BT_PROXY off >/dev/null; TSX_BT_PROXY_DEFAULT=on applyp
 grep -qx 'PROXY="off"' "$FX/run/tsx/bt.conf" && ok "BT_PROXY=off wins over a board default of on" || bad "BT_PROXY=off, board default on: $(cat "$FX/run/tsx/bt.conf")"
+# BT_ACTIVE: not set = the board default TSX_BT_ACTIVE_DEFAULT (off when the board file has none)
+set_ BT_PROXY on >/dev/null; TSX_CONF="$CFG" busybox sh "$SCRIPT" unset BT_ACTIVE >/dev/null; applyp
+grep -qx 'ACTIVE="off"' "$FX/run/tsx/bt.conf" && ok "BT_ACTIVE not set, no board default: ACTIVE off" || bad "BT_ACTIVE not set: $(cat "$FX/run/tsx/bt.conf")"
+r0=$(restarts); TSX_BT_ACTIVE_DEFAULT=on applyp
+grep -qx 'ACTIVE="on"' "$FX/run/tsx/bt.conf" && [ "$(restarts)" = $((r0 + 1)) ] \
+	&& ok "BT_ACTIVE not set follows TSX_BT_ACTIVE_DEFAULT=on of the board: ACTIVE on, tsx-esphome restarts" \
+	|| bad "BT_ACTIVE not set, board default on: $(cat "$FX/run/tsx/bt.conf"), $(restarts) restarts (was $r0)"
+set_ BT_ACTIVE off >/dev/null; TSX_BT_ACTIVE_DEFAULT=on applyp
+grep -qx 'ACTIVE="off"' "$FX/run/tsx/bt.conf" && ok "BT_ACTIVE=off wins over a board default of on" || bad "BT_ACTIVE=off, board default on: $(cat "$FX/run/tsx/bt.conf")"
+printf 'BT_ACTIVE=""\n' >> "$CFG"; TSX_BT_ACTIVE_DEFAULT=on applyp
+grep -qx 'ACTIVE="on"' "$FX/run/tsx/bt.conf" && ok "an empty BT_ACTIVE line also follows the board default" || bad "empty BT_ACTIVE line: $(cat "$FX/run/tsx/bt.conf")"
+TSX_BT_ACTIVE_DEFAULT=bogus applyp
+grep -qx 'ACTIVE="off"' "$FX/run/tsx/bt.conf" && ok "a board default other than on or off counts as off" || bad "bogus board default: $(cat "$FX/run/tsx/bt.conf")"
+TSX_CONF="$CFG" busybox sh "$SCRIPT" unset BT_ACTIVE >/dev/null; set_ BT_PROXY off >/dev/null; applyp
 echo "== AUTO_BRIGHTNESS and ALS_SCALE: /run/tsx/als.panel for tsx-als =="
 rm -f "$FX/run/tsx/als.panel"; applyp
 [ ! -e "$FX/run/tsx/als.panel" ] && ok "als.panel: not written while neither key is set" || bad "als.panel written by default: $(cat "$FX/run/tsx/als.panel")"
@@ -398,6 +412,25 @@ set_ AUTO_BRIGHTNESS on >/dev/null; applyp
 grep -qx 'ALS_AUTO="1"' "$FX/run/tsx/als.panel" && ok "AUTO_BRIGHTNESS=on -> ALS_AUTO=1" || bad "als.panel on: $(cat "$FX/run/tsx/als.panel")"
 for k in AUTO_BRIGHTNESS ALS_SCALE; do TSX_CONF="$CFG" busybox sh "$SCRIPT" unset $k >/dev/null; done; applyp
 [ ! -e "$FX/run/tsx/als.panel" ] && ok "both keys unset: als.panel removed" || bad "als.panel left behind"
+
+echo "== AUTO_BRIGHTNESS back on (the setup page, a set by hand): the fixed level and the offset of tsx-idled go =="
+BR="$FX/run/tsx/brightness" BO="$FX/run/tsx/brightness-offset"
+fixed() { echo 16 > "$BR"; echo 40 > "$BO"; }
+gone() { [ ! -e "$BR" ] && [ ! -e "$BO" ]; }
+kept() { [ "$(cat "$BR" 2>/dev/null)" = 16 ] && [ "$(cat "$BO" 2>/dev/null)" = 40 ]; }
+rm -f "$FX/run/tsx/als.panel"; fixed; set_ AUTO_BRIGHTNESS off >/dev/null; applyp
+kept && ok "the first apply (no als.panel yet) keeps the fixed level" || bad "first apply removed the fixed level"
+applyp; kept && ok "an apply with AUTO_BRIGHTNESS=off unchanged keeps the fixed level" || bad "unchanged off removed it"
+set_ AUTO_BRIGHTNESS on >/dev/null; applyp
+gone && ok "AUTO_BRIGHTNESS off -> on removes the fixed level and the offset" || bad "off -> on kept: $(ls "$FX/run/tsx" | grep '^brightness' | tr '\n' ' ')"
+fixed; applyp; kept && ok "an apply with AUTO_BRIGHTNESS=on unchanged keeps a fixed level (a front key, a set from before)" || bad "unchanged on removed it"
+set_ AUTO_BRIGHTNESS off >/dev/null; applyp; kept && ok "AUTO_BRIGHTNESS on -> off keeps the fixed level (the Backlight number sets it first)" || bad "on -> off removed it"
+TSX_CONF="$CFG" busybox sh "$SCRIPT" unset AUTO_BRIGHTNESS >/dev/null; applyp
+gone && ok "AUTO_BRIGHTNESS off -> not set (the default, on) removes the fixed level and the offset" || bad "off -> default kept it"
+set_ AUTO_BRIGHTNESS off >/dev/null; applyp; fixed
+printf 'ALS=no\nREASON=FAKE-100 no light sensor\n' > "$FX/run/tsx/hw.conf"; set_ AUTO_BRIGHTNESS on >/dev/null 2>&1; applyp
+kept && ok "a panel without a light sensor (hw.conf ALS=no): nothing is removed" || bad "no sensor: the fixed level was removed"
+rm -f "$FX/run/tsx/hw.conf" "$BR" "$BO"; TSX_CONF="$CFG" busybox sh "$SCRIPT" unset AUTO_BRIGHTNESS >/dev/null; applyp
 
 echo "== a panel without a microphone or a Bluetooth module (hw.conf, REASON) =="
 CFG3="$W/panel-nopart.conf"; FX3="$W/fx-nopart"; mkdir -p "$FX3/run/tsx" "$FX3/etc"

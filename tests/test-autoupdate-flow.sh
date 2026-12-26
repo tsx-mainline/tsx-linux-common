@@ -13,6 +13,8 @@ set -u
 # The made-up board for the scripts that read a board file.
 . "$(dirname "$0")/lib/board.sh"
 HERE=$(cd "$(dirname "$0")" && pwd); BIN=$HERE/../autoupdate/usr/local/sbin/tsx-autoupdate
+. "$HERE/lib/paths.sh"
+export TSX_DEFAULTS_DIR=$(defaults_dir)   # the defaults of the packages, as on the panel
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 fail=0
@@ -20,19 +22,73 @@ REALDATE=$(command -v date)
 
 cat > "$T/bin/apk" <<EOF
 #!/bin/sh
+# The global options --no-network and --timeout N: logged in apk.opts, then
+# dropped, so that apk.calls has the call as before ("APK update", "APK info -v").
+nonet=0 to= a= skip=
+for x in "\$@"; do
+	if [ -n "\$skip" ]; then skip=; to=\$x; continue; fi
+	case \$x in
+	--no-network) nonet=1;;
+	--no-logfile) echo "\$* nolog" >> "$T/apk.nolog";;
+	--timeout) skip=1;;
+	*) a="\$a \$x";;
+	esac
+done
+set -- \$a
 echo "APK \$*" >> "$T/apk.calls"
+echo "\$* nonet=\$nonet timeout=\${to:-none}" >> "$T/apk.opts"
+# APK_NET_WAIT=S: no way out to the network. As measured with apk-tools 3.0.8,
+# apk update and apk info -v (it fetches the index of a repository with no
+# cached index) wait S seconds (the tests scale apk's 60 s down), or the
+# --timeout, if smaller. --no-network makes no network call. The simulation
+# opens only the cache.
+case "\$1 \${2:-} \${APK_NET_WAIT:+wait}" in
+"update  wait"|"info -v wait")
+	if [ \$nonet = 0 ]; then
+		w=\$APK_NET_WAIT; [ -n "\$to" ] && [ "\$to" -lt "\$w" ] && w=\$to
+		echo "\$* waited \$w" >> "$T/apk.waits"; sleep "\$w"
+	fi;;
+esac
 case "\$1 \${2:-}" in
-"update ") cat "$T/update.txt" 2>/dev/null; exit "\${APK_UPDATE_RC:-0}";;
+"update ")
+	# no lock descriptor of tsx-autoupdate reaches apk update (the run lock, the apk lock)
+	for fd in 8 9; do [ -e /proc/self/fd/\$fd ] && echo "APK-FD\$fd-UPDATE \$(readlink /proc/self/fd/\$fd)" >> "$T/fd8.log"; done
+	cat "$T/update.txt" 2>/dev/null; exit "\${APK_UPDATE_RC:-0}";;
 "upgrade --simulate") cat "$T/sim.txt" 2>/dev/null; exit 0;;
+"fetch -o")
+	# apk fetch -o DIR NAME...: as apk-tools 3.0.9, a version constraint is refused ("unable to select
+	# package", rc 1); a name gives one empty file NAME-VERSION.apk (the stub classifier does not read it):
+	# the version of the simulation, or of the line "NAME VERSION" of fetch.ver (a version that is not the
+	# pending one); FETCH_EXTRA: one more file; FETCH_NONE=1: no file (rc 0)
+	d=\$3; shift 3; frc=0
+	for n in "\$@"; do
+		case \$n in *[=~\<\>]*) echo "\${n%%[=~<>]*}: unable to select package (or its dependencies)"; frc=1; continue;; esac
+		v=\$(awk -v n="\$n" '\$1 == n { print \$2; exit }' "$T/fetch.ver" 2>/dev/null)
+		[ -n "\$v" ] || v=\$(sed -n "s/.* \$n (.* -> \\([^)]*\\)).*/\\1/p" "$T/sim.txt" | head -n 1)
+		[ -n "\${FETCH_NONE:-}" ] || : > "\$d/\$n-\$v.apk"
+	done
+	[ -z "\${FETCH_EXTRA:-}" ] || : > "\$d/\$FETCH_EXTRA"
+	ls -A "\$d" > "$T/fetch.seen"
+	[ \$frc = 0 ] || exit \$frc
+	exit "\${APK_FETCH_RC:-0}";;
 "upgrade "|"upgrade --force-missing-repositories")
 	# a descriptor of the lock of tsx-autoupdate must not reach apk
 	[ -e /proc/self/fd/8 ] && echo "APK-FD8 \$(readlink /proc/self/fd/8)" >> "$T/fd8.log"
+	[ -e /proc/self/fd/9 ] && echo "APK-FD9 \$(readlink /proc/self/fd/9)" >> "$T/fd8.log"
 	# The state that Home Assistant sees while apk runs.
 	cp "$T/run/update-ha-state.json" "$T/during.json" 2>/dev/null; cp "$T/run/update.state" "$T/during.state" 2>/dev/null
 	# A good install makes the next board version the installed one.
 	if [ "\${APK_UPGRADE_RC:-0}" = 0 ] && [ -f "$T/board.next" ]; then mv "$T/board.next" "$T/board.ver"; fi
+	# what apk installs although the simulation did not list it (also after a failed upgrade)
+	if [ -f "$T/musl.next" ]; then mv "$T/musl.next" "$T/musl.ver"; fi
+	if [ -f "$T/info.empty.next" ]; then mv "$T/info.empty.next" "$T/info.empty"; fi
+	if [ -f "$T/libfoo.next" ]; then mv "$T/libfoo.next" "$T/libfoo.ver"; fi
+	if [ -f "$T/extra.next" ]; then mv "$T/extra.next" "$T/extra.txt"; fi
 	exit "\${APK_UPGRADE_RC:-0}";;
-"info -v") printf 'libfoo-%s-r0\nmusl-1.2.5-r0\ntsx-base-%s-r0\n' "\${LIBFOO_INSTALLED:-1.0.0}" "\$(cat "$T/base.ver")"
+"info -v") [ -f "$T/info.empty" ] && exit 0
+	printf 'libfoo-%s-r0\nmusl-%s-r0\ntsx-base-%s-r0\n' "\$(cat "$T/libfoo.ver" 2>/dev/null || echo "\${LIBFOO_INSTALLED:-1.0.0}")" "\$(cat "$T/musl.ver" 2>/dev/null || echo 1.2.5)" "\$(cat "$T/base.ver")"
+	# extra.txt: more installed lines (a test removes one by an empty extra.next)
+	cat "$T/extra.txt" 2>/dev/null
 	# the board package and one of its subpackages (a digit must follow the name)
 	# BOARDPKG names the board package (a test of TSX_PKG_PREFIX sets it)
 	[ -f "$T/board.ver" ] && printf '%s-%s-r2\n%s-ha-9.9.9-r0\n' "\${BOARDPKG:-tsx-fake-board}" "\$(cat "$T/board.ver")" "\${BOARDPKG:-tsx-fake-board}"
@@ -68,7 +124,7 @@ mkdir -p "$T/initd"; : > "$T/initd/kiosk"   # the kiosk service exists (the kios
 
 run() {  # run SUBCOMMAND  (env NOWDATE/NOWHHMM/APK_UPGRADE_RC/etc already exported)
 	PATH="$T/bin:$PATH" \
-	TSX_AUTOUPDATE_CONF="$T/autoupdate.conf" TSX_BOOT_ID_FILE="$T/bootid" TSX_RUN_DIR="$T/run" TSX_STATE_DIR="$T/state" \
+	TSX_AUTOUPDATE_CONF="$T/autoupdate.conf" TSX_BOOT_ID_FILE="$T/bootid" TSX_RUN_DIR="$T/run" TSX_STATE_DIR="${STATE_OVR:-$T/state}" \
 	TSX_LOG="$T/tsx-autoupdate.log" TSX_IDLED_STATE="$T/idled" TSX_KIOSK_CONF="$T/kiosk.conf" \
 	TSX_BUILD_ID_FILE="$T/buildid" TSX_INITD="$T/initd" TSX_BACKLIGHT_CLASS="$T/bl" TSX_HEALTH_POLL=1 \
 	TSX_RUNLEVELS="$T/runlevels" sh "$BIN" "$@"
@@ -404,6 +460,7 @@ printf 'ENABLED=1\nWINDOW=03:00-05:00\nREBOOT=auto\n' > "$T/autoupdate.conf"
 reset_state() {  # a panel that booted with the board 0.3.5, nothing pending
 	rm -rf "$T/state" "$T/run" "$T/state/reboot-marker"; : > "$T/sim.txt"; : > "$T/update.txt"
 	echo 0.3.5 > "$T/board.ver"; rm -f "$T/board.next"; echo 0.3.5 > "$T/base.ver"
+	rm -f "$T/musl.ver" "$T/musl.next" "$T/info.empty" "$T/info.empty.next" "$T/libfoo.ver" "$T/libfoo.next" "$T/extra.txt" "$T/extra.next"
 	echo "boot-$1" > "$T/bootid"; echo blank > "$T/idled"; reset_calls
 }
 SIM_BOARD='(1/2) Upgrading tsx-fake-board (0.3.5-r2 -> 0.3.6-r0)\n(2/2) Upgrading tsx-base (0.3.5-r0 -> 0.3.6-r0)\n'
@@ -518,6 +575,10 @@ REBOOT=auto
 cfg 'ENABLED=0
 REBOOT=never
 '; chk "$(get mode)/$(get auto-restart)" manual/off "20f: old keys: ENABLED=0 is manual, REBOOT=never is off"
+cfg 'ENABLED=0
+'; chk "$(get mode)/$(get auto-restart)" manual/on "20f: old key ENABLED=0 alone, over the package defaults"
+cfg 'REBOOT=never
+'; chk "$(get mode)/$(get auto-restart)" auto/off "20f: old key REBOOT=never alone, over the package defaults"
 cfg 'ENABLED=0
 REBOOT=never
 MODE=auto
@@ -858,7 +919,7 @@ grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-10: Install did not resta
 reset_state 53; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"
 TSX_FAKE_POST_UPDATE_RC=0 TSX_FAKE_POST_UPDATE_SLEEP=2 NOWDATE=2026-02-13 NOWHHMM=12:50 run now >/dev/null &
 RP=$!; sleep 1
-chk "$(cat "$T/run/restart-block" 2>/dev/null)" busy "20l-11: busy while the install runs"
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-11: hold owed while the install runs (the field is owed)"
 wait $RP
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-11: the file stays after a good install"; fail=1; }
 reset_state 54; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"
@@ -914,6 +975,250 @@ sed -i -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
 echo boot-59 > "$T/bootid"; NOWDATE=2026-02-15 NOWHHMM=12:11 run boot >/dev/null
 chk "$(sed -n 's/^in_progress //p' "$T/state/fields")/$(ha .in_progress)" "0/false" "20l-15: the boot ends in_progress (post_update empty)"
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-15: a restart block after the boot"; fail=1; }
+# 20l-17: the restart decision for the hooks (TSX_UPDATE_RESTART, "Board hooks"): a shell variable, never
+# exported, set before each hook call; the post hook also gets 1 when apk changed a package that needs a
+# restart although the check did not list it (the safety net), and the restart follows then
+RL="$T/restart.log"; export TSX_FAKE_RESTART_LOG=$RL
+rl() { [ -f "$RL" ] && tr '\n' ',' < "$RL" | sed 's/,$//'; }
+conf manual on
+# a package that needs no restart: 0 for both hooks, no restart
+reset_state 62; rm -f "$PU" "$HOOK" "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:00 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: libfoo: the decision 0 for both hooks, a shell variable"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: restarted for libfoo"; fail=1; }
+chk "$(pu_state)/$(sed -n 's/^restart_required //p' "$T/state/fields")" "/0" "20l-17: libfoo: nothing open, no restart required"
+# libfoo listed and installed (its line of apk info -v changes): still 0, no restart
+reset_state 62; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.1 > "$T/libfoo.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:05 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-17: libfoo changes as listed: 0 for both hooks, no restart"
+# apk removes a package that needs a restart (an unlisted linux-firmware subpackage): the post hook gets 1
+reset_state 62; rm -f "$RL"; printf 'linux-firmware-brcm-20261101-r0\n' > "$T/extra.txt"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; : > "$T/extra.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:06 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: a removed linux-firmware package: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after the removal of a restart-class package"; fail=1; }
+# apk adds an unlisted new package that needs a restart (tsx-foo): the post hook gets 1
+reset_state 62; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; printf 'tsx-foo-0.1.0-r0\n' > "$T/extra.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:07 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: an unlisted new tsx-foo: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after an unlisted new tsx-foo"; fail=1; }
+# a package that needs a restart: 1 for both hooks, the restart
+reset_state 63; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:10 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-17: the board package: the decision 1 for both hooks"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart for the board package"; fail=1; }
+# a value from the environment is never used (and the hooks never see it exported)
+reset_state 64; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_UPDATE_RESTART=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:20 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: TSX_UPDATE_RESTART=1 in the environment: not used"
+reset_state 65; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:21 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-17: TSX_UPDATE_RESTART=0 in the environment: not used"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart with TSX_UPDATE_RESTART=0 in the environment"; fail=1; }
+# the safety net: only libfoo is listed, but apk upgrades musl too: the post hook gets 1, then the restart
+reset_state 66; rm -f "$RL"; : > "$T/tsx-autoupdate.log"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:30 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: the safety net: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: the safety net: no restart"; fail=1; }
+grep -q 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (musl' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-17: the safety net: no log line"; fail=1; }
+chk "$(pu_state)/$(sed -n 's/^restart_required //p' "$T/state/fields")" "/1" "20l-17: the safety net: restart required"
+# the safety net with AUTO_RESTART=off: the step with 1, restart required, no restart
+reset_state 67; rm -f "$RL"; conf manual off
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=12:40 run now >/dev/null
+chk "$(rl)/$(ha .restart_required)" "pre 0 shell,post 1 shell/true" "20l-17: the safety net, AUTO_RESTART=off: restart required"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: the safety net restarted with AUTO_RESTART=off"; fail=1; }
+conf manual on
+# the safety net, the step fails (1, then 21): no restart, retry / hold as before
+for prc in 1 21; do
+	reset_state 68; rm -f "$RL"
+	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+	TSX_FAKE_POST_UPDATE_RC=$prc NOWDATE=2026-02-16 NOWHHMM=12:50 run now >/dev/null
+	want="retry 1"; [ $prc = 1 ] || want="hold $prc"
+	chk "$(rl)/$(pu_state)" "pre 0 shell,post 1 shell/$want" "20l-17: the safety net, the step fails with $prc"
+	grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: the safety net restarted after the step failed with $prc"; fail=1; }
+done
+# the safety net after a failed apk upgrade: the step gets 1, no restart (as every failed upgrade)
+reset_state 69; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+TSX_FAKE_POST_UPDATE_RC=0 APK_UPGRADE_RC=3 NOWDATE=2026-02-16 NOWHHMM=13:00 run now >/dev/null
+chk "$(rl)/$(jf "$T/run/update.json" .last_result)" "pre 0 shell,post 1 shell/apk upgrade rc=3" "20l-17: a failed upgrade that changed musl: the step gets 1"
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-17: restarted after a failed upgrade"; fail=1; }
+# a failed upgrade that changed nothing that needs a restart: 0
+reset_state 70; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 APK_UPGRADE_RC=3 NOWDATE=2026-02-16 NOWHHMM=13:05 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-17: a failed plain upgrade: 0 for both hooks"
+# an empty apk info -v after the upgrade counts as a change that needs a restart
+reset_state 71; rm -f "$RL"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; : > "$T/info.empty.next"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:10 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 1 shell" "20l-17: an empty apk info -v: the post hook gets 1"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: no restart after an empty apk info -v"; fail=1; }
+rm -f "$T/info.empty"
+# retry 1 open and a package that needs no restart pending: 1 for both hooks (the full step), the restart
+reset_state 72; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-16 NOWHHMM=13:20 run now >/dev/null
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; reset_calls; rm -f "$RL"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:21 run now >/dev/null
+chk "$(rl)/$(pu_state)" "pre 1 shell,post 1 shell/" "20l-17: retry 1 with libfoo pending: 1 for both hooks"
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20l-17: retry 1 with libfoo: no restart"; fail=1; }
+# a new try with nothing pending, and post-update by hand: 1, also with 0 in the environment
+reset_state 73; rm -f "$RL"
+printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-16 NOWHHMM=13:30 run now >/dev/null
+: > "$T/sim.txt"; rm -f "$RL"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:31 run now >/dev/null
+chk "$(rl)" "post 1 shell" "20l-17: the new try with nothing pending: 1"
+rm -f "$RL"
+TSX_UPDATE_RESTART=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-16 NOWHHMM=13:32 run post-update >/dev/null 2>&1
+chk "$(rl)" "post 1 shell" "20l-17: post-update by hand: 1 (0 in the environment is not used)"
+
+# 20l-18: the restart class by files (TSX_RESTART_BY_FILES=on, docs/autoupdate.md "The restart class by
+# files"): apk fetch of the pending packages, then the classifier (a stub here: tests/test-restart-class.sh
+# tests the real one); its decision goes to both hooks and the restart. Fail-safe: 1.
+cat > "$T/bin/rclass" <<EOF2
+#!/bin/sh
+# the exit status is the decision: 10 = 0 (plain), anything else = 1
+echo "\$*" >> "$T/rclass.calls"
+case "\$*" in
+*" owned "*) o=\$(cat "$T/rclass.owned" 2>/dev/null); [ "\${o:-0}" = 1 ] && { echo "decision 1"; exit 1; }; echo "decision unknown"; exit 10;;
+esac
+d=\$(cat "$T/rclass.out" 2>/dev/null)
+case \$d in
+none) exit 0;;
+lie) echo "decision 0"; exit 1;;
+1) echo "decision 1"; exit 1;;
+*) echo "decision 0"; exit 10;;
+esac
+EOF2
+chmod +x "$T/bin/rclass"
+export TSX_RESTART_BY_FILES=on TSX_BOOT_PATH_SERVICES="boot-ok mark" TSX_RESTART_CLASS="$T/bin/rclass"
+rcl() { [ -f "$T/rclass.calls" ] && tr '\n' ',' < "$T/rclass.calls" | sed 's/,$//'; }
+rbf() {  # rbf N: a fresh state with libfoo pending (needs no restart by name)
+	reset_state "$1"; rm -f "$RL" "$T/rclass.calls" "$T/rclass.out" "$T/rclass.owned" "$T/fetch.seen" "$T/fetch.ver"
+	printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
+}
+rbf 74
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:00 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the classifier says 0: no arm decision, no restart"
+chk "$(cat "$T/fetch.seen" 2>/dev/null)" "libfoo-1.1-r0.apk" "20l-18: apk fetch of the pending package into the fetch folder (NAME-VERSION.apk)"
+grep -qx "APK fetch -o $T/state/fetch libfoo" "$T/apk.calls" || { echo "FAIL: 20l-18: apk fetch not by the bare name (apk-tools 3 refuses NAME=VERSION): $(grep '^APK fetch' "$T/apk.calls")"; fail=1; }
+chk "$(rcl)" "--service boot-ok mark owned libfoo,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0" "20l-18: the classifier: owned first, then decide with the board's services, the folder and NAME=VERSION"
+grep -q '^fetch -o .* nonet=0 timeout=20$' "$T/apk.opts" || { echo "FAIL: 20l-18: apk fetch without --timeout 20: $(grep '^fetch' "$T/apk.opts")"; fail=1; }
+[ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the fetch folder stays"; fail=1; }
+grep -q '^APK fetch -o' "$T/apk.calls" || { echo "FAIL: 20l-18: no apk fetch call"; fail=1; }
+grep -q 'restart class by files: decision 0' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the decision"; fail=1; }
+rbf 75; echo 1 > "$T/rclass.out"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:05 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")/$(sed -n 's/^restart_required //p' "$T/state/fields")" "pre 1 shell,post 1 shell/1/1" "20l-18: the classifier says 1: both hooks 1, the restart"
+grep -q 'restart class by files: decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the decision 1"; fail=1; }
+rbf 76; echo none > "$T/rclass.out"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:10 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/1" "20l-18: no decision line from the classifier: 1"
+rbf 77
+TSX_FAKE_POST_UPDATE_RC=0 APK_FETCH_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: a failed apk fetch: 1, decide does not run"
+# the fetched file is not the pending version (apk fetch takes the best version of the repositories; the
+# install takes the pending one): 1, decide does not run; the same for a missing file and for one more file
+rbf 91; echo 'libfoo 1.2-r0' > "$T/fetch.ver"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)/$(cat "$T/fetch.seen")" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo/libfoo-1.2-r0.apk" "20l-18: another version fetched: 1, decide does not run"
+grep -q 'the fetched files are not the pending versions (no libfoo-1.1-r0.apk): decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other version"; fail=1; }
+rbf 92
+FETCH_NONE=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: apk fetch rc 0 but no file: 1, decide does not run"
+rbf 93; : > "$T/tsx-autoupdate.log"
+FETCH_EXTRA=libbar-1-r0.apk TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(rcl)" "pre 1 shell,post 1 shell/--service boot-ok mark owned libfoo" "20l-18: one more file in the fetch folder: 1, decide does not run"
+grep -q 'the fetched files are not the pending versions (also libbar-1-r0.apk): decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other file"; fail=1; }
+rbf 94
+FETCH_EXTRA=.libfoo-1.1-r0.apk.part TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-18: a hidden file in the fetch folder: 1"
+# two pending packages, one name with a dot and a plus: both fetched by name, 0
+rbf 95; printf '(1/2) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n(2/2) Upgrading gtk+2.0.x (2.24-r0 -> 2.25_p1-r3)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep '^APK fetch' "$T/apk.calls")/$(tr '\n' ' ' < "$T/fetch.seen")" "pre 0 shell,post 0 shell/APK fetch -o $T/state/fetch libfoo gtk+2.0.x/gtk+2.0.x-2.25_p1-r3.apk libfoo-1.1-r0.apk " "20l-18: two packages, a name with a dot and a plus: by name, 0"
+chk "$(rcl)" "--service boot-ok mark owned libfoo gtk+2.0.x,--service boot-ok mark decide $T/state/fetch libfoo=1.1-r0 gtk+2.0.x=2.25_p1-r3" "20l-18: two packages: decide gets NAME=VERSION of both"
+# the safety net by files (review MINOR-1): an inspected package that apk upgrade installs in the inspected
+# version: 0; in another version (an index that changed after the fetch): the post hook gets 1, the restart
+rbf 96; echo 1.1 > "$T/libfoo.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 0 shell/0" "20l-18: the inspected libfoo-1.1-r0 installed as inspected: 0, no restart"
+rbf 97; echo 1.2 > "$T/libfoo.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:15 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 1 shell/1" "20l-18: libfoo-1.2-r0 installed although 1.1-r0 was inspected: the post hook gets 1, the restart"
+grep -q 'apk installed libfoo in another version than the restart class by files inspected (libfoo-1.1-r0): restart decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the other installed version"; fail=1; }
+# a pending package that a version constraint names would be refused by apk-tools 3 (the old form): the stub refuses it too
+out=$(PATH="$T/bin:$PATH" apk fetch -o "$T" 'libfoo=1.1-r0'); rc=$?
+chk "$rc/$out" "1/libfoo: unable to select package (or its dependencies)" "20l-18: the apk stub refuses NAME=VERSION as apk-tools 3.0.9 does"
+# the installed files decide (owned exit 1): 1 with no fetch
+rbf 86; echo 1 > "$T/rclass.owned"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:16 run now >/dev/null
+chk "$(rl)/$(grep -c '^APK fetch' "$T/apk.calls")/$(grep -c '^CALL reboot' "$T/calls")" "pre 1 shell,post 1 shell/0/1" "20l-18: owned says 1: no fetch, both hooks 1, the restart"
+# a line "decision 0" with another exit status (review MINOR-1): 1
+rbf 87; echo lie > "$T/rclass.out"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:17 run now >/dev/null
+chk "$(rl)" "pre 1 shell,post 1 shell" "20l-18: the output says decision 0 but the exit status is not 10: 1"
+# a classifier path that does not exist: 1 (no checkout fallback when TSX_RESTART_CLASS is set)
+rbf 88
+TSX_RESTART_CLASS=$T/no-such-classifier TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:18 run now >/dev/null
+chk "$(rl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 1 shell,post 1 shell/0" "20l-18: no classifier: 1, no fetch"
+# the name rule already says 1 (musl): no fetch, no classifier
+rbf 78; printf '(1/1) Upgrading musl (1.2.5-r0 -> 1.2.5-r1)\n' > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:20 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 1 shell,post 1 shell//0" "20l-18: the name rule says 1: no fetch, no classifier"
+# the board step of an earlier install is open (retry 1): the full step, no fetch
+rbf 79; printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+TSX_FAKE_POST_UPDATE_RC=1 NOWDATE=2026-02-17 NOWHHMM=12:25 run now >/dev/null
+chk "$(pu_state)/$(cat "$T/run/restart-block" 2>/dev/null)" "retry 1/hold retry 1" "20l-18: retry 1 blocks the Restart button (hold retry 1)"
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; reset_calls; rm -f "$RL" "$T/rclass.calls"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:26 run now >/dev/null
+chk "$(rl)/$(rcl)/$(pu_state)" "pre 1 shell,post 1 shell//" "20l-18: retry 1 open: no fetch, both hooks 1"
+[ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-18: the block stays after the good step"; fail=1; }
+# the safety net by files: apk also adds libbar, which was not pending (not inspected): 1, the restart
+rbf 80; printf 'libbar-1-r0\n' > "$T/extra.next"; : > "$T/tsx-autoupdate.log"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:30 run now >/dev/null
+chk "$(rl)/$(grep -c '^CALL reboot' "$T/calls")" "pre 0 shell,post 1 shell/1" "20l-18: an unlisted, uninspected package: the post hook gets 1, the restart"
+grep -q 'apk changed libbar, which the restart class by files did not inspect: restart decision 1' "$T/tsx-autoupdate.log" || { echo "FAIL: 20l-18: no log line of the safety net by files"; fail=1; }
+# a board that does not opt in: no fetch, no classifier (the decision of the check)
+rbf 81
+TSX_RESTART_BY_FILES=off TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:35 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")" "pre 0 shell,post 0 shell//0" "20l-18: TSX_RESTART_BY_FILES off: no fetch, no classifier"
+# "owed" after a power loss blocks the Restart button too (hold owed)
+rbf 82
+NOWDATE=2026-02-17 NOWHHMM=12:40 run check >/dev/null
+sed -i -e 's/^post_update.*/post_update owed/' -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
+echo boot-83 > "$T/bootid"; NOWDATE=2026-02-17 NOWHHMM=12:41 run boot >/dev/null
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-18: owed after a boot: the block hold owed"
+# a run that died with no boot left in_progress 1 and owed (review MINOR-3): a check writes hold owed, not busy
+rbf 89
+NOWDATE=2026-02-17 NOWHHMM=12:42 run check >/dev/null
+sed -i -e 's/^post_update.*/post_update owed/' -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
+NOWDATE=2026-02-17 NOWHHMM=12:43 run check >/dev/null
+chk "$(cat "$T/run/restart-block" 2>/dev/null)" "hold owed" "20l-18: a stale in_progress with owed: hold owed (not busy)"
+# a stale fetch folder of a run that a boot cut short is removed at the boot
+mkdir -p "$T/state/fetch"; : > "$T/state/fetch/x.apk"; echo boot-90 > "$T/bootid"
+NOWDATE=2026-02-17 NOWHHMM=12:44 run boot >/dev/null
+[ -e "$T/state/fetch" ] && { echo "FAIL: 20l-18: the stale fetch folder stays after a boot"; fail=1; }
+# the read-only install check of the board refuses: nothing is fetched, no hook runs
+rbf 84
+TSX_FAKE_INSTALL_CHECK=1 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:45 run now >/dev/null
+chk "$(rl)/$(rcl)/$(grep -c '^APK fetch' "$T/apk.calls")/$(grep -cx 'APK upgrade' "$T/apk.calls")" "//0/0" "20l-18: the install check refuses: no fetch, no classifier, no hook, no apk upgrade"
+chk "$(sed -n 's/^last_result //p' "$T/state/fields")/$(jf "$T/run/update.json" .pending_count)" "install check rc=1/1" "20l-18: last_result names the check, the package stays pending"
+rbf 85
+TSX_FAKE_INSTALL_CHECK=0 TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-02-17 NOWHHMM=12:46 run now >/dev/null
+chk "$(rl)" "pre 0 shell,post 0 shell" "20l-18: the install check passes: the install as before"
+unset TSX_RESTART_BY_FILES TSX_BOOT_PATH_SERVICES TSX_RESTART_CLASS
+unset TSX_FAKE_RESTART_LOG
 unset TSX_FAKE_PRE_UPDATE TSX_FAKE_PRE_UPDATE_PEEK TSX_FAKE_POST_UPDATE TSX_FAKE_POST_UPDATE_FIELDS
 reset_state 45
 # 20l-16: a board without the hook keeps its old behaviour: the boot leaves in_progress as it is
@@ -923,10 +1228,357 @@ echo boot-60 > "$T/bootid"; NOWDATE=2026-02-15 NOWHHMM=12:21 run boot >/dev/null
 chk "$(sed -n 's/^in_progress //p' "$T/state/fields")" "1" "20l-16: no hook: the boot does not touch in_progress"
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-16: no hook: a restart-block file"; fail=1; }
 reset_state 61
+# 20l-16b: a board without hooks: no compare of the installed packages (one apk info -v after the upgrade,
+# as before), and a package that apk changed but the check did not list gives no restart (as before)
+conf manual on
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo 1.2.6 > "$T/musl.next"
+NOWDATE=2026-02-16 NOWHHMM=14:00 run check >/dev/null; reset_calls; : > "$T/tsx-autoupdate.log"
+NOWDATE=2026-02-16 NOWHHMM=14:01 run now >/dev/null
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20l-16b: no hook: restarted for an unlisted musl"; fail=1; }
+chk "$(sed -n '/^APK upgrade$/,$p' "$T/apk.calls" | grep -c '^APK info -v$')/$(sed -n '1,/^APK upgrade$/p' "$T/apk.calls" | grep -c '^APK info -v$')" "1/1" "20l-16b: no hook: apk info -v once before (the check) and once after the upgrade"
+grep -q 'restart decision' "$T/tsx-autoupdate.log" && { echo "FAIL: 20l-16b: no hook: a restart decision log line"; fail=1; }
+reset_state 61
+
+# 20m: STOP holds of an owner outside tsx-autoupdate (stop-hold set/clear/list). The hold stops every install and
+# restart, stays across status writes and boots, blocks the Restart button with its own text, and only
+# "stop-hold clear OWNER" ends it. The board-step hold (20l) is unchanged.
+export TSX_FAKE_PRE_UPDATE=$HOOK TSX_FAKE_PRE_UPDATE_PEEK=$T/apk.calls TSX_FAKE_POST_UPDATE=$PU TSX_FAKE_POST_UPDATE_FIELDS=$T/state/fields
+PCTL=$HERE/../base/usr/local/sbin/tsx-panelctl
+# pctl_reboot: the console command "tsx-panelctl reboot" against this test's run and state folders. Prints rc/reboots/text.
+pctl_reboot() {
+	: > "$T/calls"
+	_po=$(env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run" TSX_AUTOUPDATE_STATE_DIR="$T/state" TSX_REBOOT_BIN="$T/bin/reboot" busybox sh "$PCTL" reboot 2>&1); _pr=$?
+	printf '%s/%s/%s' "$_pr" "$(grep -c '^CALL reboot' "$T/calls")" "$_po"
+}
+REASON='the check after step 2 found a change (boot_b sha 1234 != 5678)'
+blk() { tr '\n' '|' < "$T/run/restart-block" 2>/dev/null; }
+# 20m-1: set: exit 0, the file, the restart block, Home Assistant, update.state, the status
+reset_state 70; rm -f "$PU" "$HOOK"; conf manual on; : > "$T/tsx-autoupdate.log"
+NOWDATE=2026-03-01 NOWHHMM=12:00 run check >/dev/null
+out=$(NOWDATE=2026-03-01 NOWHHMM=12:01 run stop-hold set step2 "$REASON" 2>&1); rc=$?
+chk "$rc" 0 "20m-1: stop-hold set exits 0 ($out)"
+chk "$(cat "$T/state/holds/step2" 2>/dev/null | tr '\n' '|')" "owner step2|set 2026-03-01T12:01:00|reason $REASON|" "20m-1: the hold file"
+chk "$(blk)" "hold stop step2|reason $REASON|" "20m-1: the restart block"
+chk "$(ha '[.title, .restart_required, .latest_version] | join("|")')" "STOP: check the panel|false|0.3.5 (stopped)" "20m-1: Home Assistant title, no restart, latest"
+ha .release_summary | head -1 | grep -qxF "STOP (step2): $REASON" || { echo "FAIL: 20m-1: notes $(ha .release_summary | head -1)"; fail=1; }
+ha .release_summary | grep -qF 'Only a person ends the STOP: tsx-autoupdate stop-hold clear step2.' || { echo "FAIL: 20m-1: the notes do not say how it ends"; fail=1; }
+chk "$(sed -n 's/^title //p' "$T/run/update.state")/$(sed -n 's/^restart-required //p' "$T/run/update.state")" "STOP: check the panel/no" "20m-1: update.state"
+chk "$(run status | head -1)" "STOP hold:      step2, set 2026-03-01T12:01:00: $REASON" "20m-1: the first line of the status"
+chk "$(run stop-hold list)" "stop-hold step2 set 2026-03-01T12:01:00 reason $REASON" "20m-1: list"
+grep -qF "stop-hold: set by step2: $REASON" "$T/tsx-autoupdate.log" || { echo "FAIL: 20m-1: no log line of the set"; fail=1; }
+case $(pctl_reboot) in "1/0/"*"a STOP holds the panel (step2: the check after step 2 found a change"*"Keep the panel powered"*) :;;
+	*) echo "FAIL: 20m-1: tsx-panelctl reboot: $(pctl_reboot)"; fail=1;; esac
+pctl_reboot | grep -q 'board step' && { echo "FAIL: 20m-1: tsx-panelctl names the board step"; fail=1; }
+
+# 20m-2: check, refresh, boot, healthcheck and the tick never remove the hold or the block
+for c in check refresh boot healthcheck; do
+	NOWDATE=2026-03-01 NOWHHMM=12:02 run $c >/dev/null 2>&1
+	chk "$([ -e "$T/state/holds/step2" ] && echo held)/$(blk)" "held/hold stop step2|reason $REASON|" "20m-2: after $c"
+done
+conf auto on; NOWDATE=2026-03-02 NOWHHMM=04:00 run >/dev/null 2>&1; conf manual on
+chk "$([ -e "$T/state/holds/step2" ] && echo held)/$(blk)" "held/hold stop step2|reason $REASON|" "20m-2: after the tick"
+# a block that a status write of an older run removed comes back with the next status write
+rm -f "$T/run/restart-block"; NOWDATE=2026-03-01 NOWHHMM=12:03 run refresh >/dev/null
+chk "$(blk)" "hold stop step2|reason $REASON|" "20m-2: refresh writes the block again"
+# the Restart button also without the block (the holds folder alone; a boot before tsx-autoupdate boot ran)
+rm -f "$T/run/restart-block"
+case $(pctl_reboot) in "1/0/"*"a STOP holds the panel (step2:"*) :;; *) echo "FAIL: 20m-2: no block file: $(pctl_reboot)"; fail=1;; esac
+# the FIFO (the Restart button of Home Assistant and of the panel) refuses with the STOP text
+: > "$T/calls"
+env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run" TSX_AUTOUPDATE_STATE_DIR="$T/state" TSX_REBOOT_BIN="$T/bin/reboot" TSX_PANELCTL_ONESHOT=1 \
+	busybox sh "$PCTL" > "$T/oneshot-m.log" 2>&1 & OP=$!
+for _ in $(seq 1 20); do grep -q "listening on" "$T/oneshot-m.log" 2>/dev/null && break; sleep 0.1; done
+echo reboot > "$T/run/panelctl"; wait $OP 2>/dev/null
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20m-2: the FIFO reboot ran during the STOP"; fail=1; }
+grep -q 'reboot refused: a STOP holds the panel (step2: ' "$T/oneshot-m.log" || { echo "FAIL: 20m-2: FIFO log: $(cat "$T/oneshot-m.log")"; fail=1; }
+
+# 20m-3: the hold survives a boot (a new boot id and an empty /run)
+rm -rf "$T/run"; echo boot-71 > "$T/bootid"
+NOWDATE=2026-03-01 NOWHHMM=12:10 run boot >/dev/null
+chk "$([ -e "$T/state/holds/step2" ] && echo held)/$(blk)/$(ha .title)" "held/hold stop step2|reason $REASON|/STOP: check the panel" "20m-3: after a boot"
+
+# 20m-4: no install, no board step, no restart: Install, the tick in the window, "restart required" with Install and with the tick
+printf "$SIM_BOARD" > "$T/sim.txt"; reset_calls; rm -f "$PU" "$HOOK"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-03-01 NOWHHMM=12:20 run now >/dev/null 2>&1
+conf auto on; TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-03-02 NOWHHMM=04:00 run >/dev/null 2>&1
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" && { echo "FAIL: 20m-4: apk upgrade during the STOP"; fail=1; }
+[ ! -s "$PU" ] && [ ! -s "$HOOK" ] || { echo "FAIL: 20m-4: a board hook ran during the STOP"; fail=1; }
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20m-4: a restart during the STOP"; fail=1; }
+grep -q 'install: STOPPED, STOP hold of step2' "$T/tsx-autoupdate.log" || { echo "FAIL: 20m-4: no log line of the stopped install"; fail=1; }
+grep -q 'STOP hold of step2 (.*): not installing, not restarting' "$T/tsx-autoupdate.log" || { echo "FAIL: 20m-4: no log line of the tick"; fail=1; }
+chk "$(jf "$T/run/update.json" .pending_count)/$(ha .title)" "2/STOP: check the panel" "20m-4: pending stays, STOP title"
+ha .release_summary | grep -q '^Pending, not installed while the STOP holds:$' || { echo "FAIL: 20m-4: the notes do not list the pending packages"; fail=1; }
+: > "$T/sim.txt"; NOWDATE=2026-03-01 NOWHHMM=12:21 run check >/dev/null
+sed -i -e 's/^restart_required.*/restart_required 1/' "$T/state/fields"; reset_calls
+NOWDATE=2026-03-01 NOWHHMM=12:22 run now >/dev/null 2>&1
+NOWDATE=2026-03-02 NOWHHMM=04:15 run >/dev/null 2>&1
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20m-4: restart required: a restart during the STOP"; fail=1; }
+chk "$(ha .restart_required)" false "20m-4: Home Assistant asks for no restart"
+conf manual on
+
+# 20m-5: post-update by hand is refused (exit 1, the step does not run), and does not end the STOP
+rm -f "$PU"
+out=$(TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-03-01 NOWHHMM=12:30 run post-update 2>&1); rc=$?
+chk "$rc/$([ -s "$PU" ] && echo ran)/$([ -e "$T/state/holds/step2" ] && echo held)" "1//held" "20m-5: post-update refused, no step, the STOP stays"
+case $out in *"a STOP hold of step2 is set"*"stop-hold clear step2"*) :;; *) echo "FAIL: 20m-5: post-update text '$out'"; fail=1;; esac
+
+# 20m-6: usage errors set nothing; a clear of another owner keeps the hold
+for a in "set" "set step2" "set Step2 x" "set -x x" "set a/b x" "set aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x" "clear" "frob"; do
+	run stop-hold $a >/dev/null 2>&1; rc=$?
+	chk "$rc" 2 "20m-6: stop-hold $a: usage"
+done
+NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set other "  " >/dev/null 2>&1; rc=$?
+chk "$rc/$(ls "$T/state/holds" | tr '\n' ' ')" "2/step2 " "20m-6: an empty reason: usage, nothing set"
+# the reason becomes one line (a control character is a space), at most 200 characters
+STATE_OVR="$T/st-cc" NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set cc "$(printf 'one\ntwo\tthree')" >/dev/null 2>&1
+chk "$(sed -n 's/^reason //p' "$T/st-cc/holds/cc")" "one two three" "20m-6: control characters in the reason"
+STATE_OVR="$T/st-cc" NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set cc "$(printf '%0300d' 0)" >/dev/null 2>&1
+chk "$(sed -n 's/^reason //p' "$T/st-cc/holds/cc" | wc -c)" 201 "20m-6: the reason is cut to 200 characters"
+STATE_OVR="$T/st-cc" NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set cc "$(printf 'caf\303\251 ok')" >/dev/null 2>&1
+chk "$(sed -n 's/^reason //p' "$T/st-cc/holds/cc")" "caf?? ok" "20m-6: a byte outside printable ASCII becomes ?"
+rm -rf "$T/st-cc"; NOWDATE=2026-03-01 NOWHHMM=12:31 run refresh >/dev/null
+# a folder that cannot be written: exit 1, nothing set (as root the write would work: not tested then)
+if [ "$(id -u)" != 0 ]; then
+	mkdir -p "$T/ro"; chmod 555 "$T/ro"
+	out=$(STATE_OVR="$T/ro/st" NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set x "a reason" 2>&1); rc=$?
+	chk "$rc/$([ -e "$T/ro/st/holds/x" ] && echo set)" "1/" "20m-6: a folder that cannot be made: exit 1"
+	case $out in *"the STOP hold is NOT set"*) :;; *) echo "FAIL: 20m-6: text '$out'"; fail=1;; esac
+	mkdir -p "$T/ro2/holds"; chmod 555 "$T/ro2/holds"
+	out=$(STATE_OVR="$T/ro2" NOWDATE=2026-03-01 NOWHHMM=12:31 run stop-hold set x "a reason" 2>&1); rc=$?
+	chk "$rc/$(ls -A "$T/ro2/holds" | tr '\n' ' ')" "1/" "20m-6: a hold folder that cannot be written: exit 1, no file left"
+	case $out in *"cannot write"*"the STOP hold is NOT set"*) :;; *) echo "FAIL: 20m-6: text '$out'"; fail=1;; esac
+	chmod 755 "$T/ro" "$T/ro2/holds"
+fi
+run stop-hold clear nobody >/dev/null 2>&1; rc=$?
+chk "$rc/$([ -e "$T/state/holds/step2" ] && echo held)" "1/held" "20m-6: clear of an owner with no hold: exit 1, the STOP stays"
+
+# 20m-7: two owners: a clear of one keeps the other
+NOWDATE=2026-03-01 NOWHHMM=12:32 run stop-hold set aaa "first by name" >/dev/null; rc=$?
+chk "$rc/$(head -n 1 "$T/run/restart-block")" "0/hold stop aaa" "20m-7: the first hold by name in the block"
+run status | grep -q '^                STOP holds: aaa step2' || { echo "FAIL: 20m-7: the status does not list both"; fail=1; }
+NOWDATE=2026-03-01 NOWHHMM=12:33 run stop-hold clear aaa >/dev/null; rc=$?
+chk "$rc/$(blk)" "0/hold stop step2|reason $REASON|" "20m-7: clear aaa: the step2 STOP stays"
+
+# 20m-8: a STOP set while an install runs: the install ends, the restart does not run
+NOWDATE=2026-03-01 NOWHHMM=12:34 run stop-hold clear step2 >/dev/null
+reset_calls; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"
+TSX_FAKE_POST_UPDATE_RC=0 TSX_FAKE_POST_UPDATE_SLEEP=2 NOWDATE=2026-03-01 NOWHHMM=12:40 run now >/dev/null 2>&1 & RP=$!
+sleep 1
+NOWDATE=2026-03-01 NOWHHMM=12:40 run stop-hold set step2 "$REASON" >/dev/null 2>&1; rc=$?
+wait $RP
+chk "$rc/$(cat "$PU" 2>/dev/null | tr '\n' ' ')/$(grep -c '^CALL reboot' "$T/calls")" "0/1 1 /0" "20m-8: the install ran its step, no restart after the STOP"
+grep -q 'restart refused: STOP hold of step2' "$T/tsx-autoupdate.log" || { echo "FAIL: 20m-8: no log line of the refused restart"; fail=1; }
+chk "$(blk)" "hold stop step2|reason $REASON|" "20m-8: the block after the install"
+
+# 20m-9: only the clear ends it; after it the normal paths come back (Install restarts the open restart)
+out=$(NOWDATE=2026-03-01 NOWHHMM=12:50 run stop-hold clear step2 2>&1); rc=$?
+chk "$rc/$([ -e "$T/state/holds/step2" ] && echo held)/$([ -e "$T/run/restart-block" ] && echo block)" "0//" "20m-9: clear: no hold, no block"
+case $out in *"the STOP hold of step2 is cleared (it was: $REASON)."*) :;; *) echo "FAIL: 20m-9: clear text '$out'"; fail=1;; esac
+grep -qF "stop-hold: the STOP hold of step2 cleared by hand (it was: $REASON)" "$T/tsx-autoupdate.log" || { echo "FAIL: 20m-9: no log line of the clear"; fail=1; }
+chk "$(ha .title)/$(ha .restart_required)" "Restart required to finish the update/true" "20m-9: Home Assistant after the clear"
+run stop-hold list >/dev/null 2>&1; chk "$?" 1 "20m-9: list: none"
+reset_calls; NOWDATE=2026-03-01 NOWHHMM=12:51 run now >/dev/null 2>&1
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 20m-9: Install did not restart after the clear"; fail=1; }
+chk "$(pctl_reboot | cut -d/ -f1-2)" "0/1" "20m-9: tsx-panelctl reboot works again"
+
+# 20m-10: a board-step hold and a STOP: the STOP wins in the block; its clear gives the board-step hold back,
+# unchanged; post-update 0 then ends that hold as before
+reset_state 72; rm -f "$PU"; printf "$SIM_BOARD" > "$T/sim.txt"; conf manual on
+TSX_FAKE_POST_UPDATE_RC=23 NOWDATE=2026-03-03 NOWHHMM=12:00 run now >/dev/null
+: > "$T/sim.txt"
+NOWDATE=2026-03-03 NOWHHMM=12:01 run stop-hold set step2 "$REASON" >/dev/null
+chk "$(pu_state)/$(head -n 1 "$T/run/restart-block")" "hold 23/hold stop step2" "20m-10: both: the STOP in the block, post_update unchanged"
+ha .release_summary | grep -qF 'The board step after an install is not done either (hold 23).' || { echo "FAIL: 20m-10: the notes do not name the board-step hold"; fail=1; }
+NOWDATE=2026-03-03 NOWHHMM=12:02 run stop-hold clear step2 >/dev/null
+chk "$(pu_state)/$(blk)/$(ha .title)" "hold 23/hold 23|/Update stopped: check the panel" "20m-10: after the clear: the board-step hold as before"
+TSX_FAKE_POST_UPDATE_RC=0 NOWDATE=2026-03-03 NOWHHMM=12:03 run post-update >/dev/null 2>&1
+chk "$(pu_state)/$([ -e "$T/run/restart-block" ] && echo block)" "/" "20m-10: post-update 0 ends the board-step hold"
+
+# 20m-11: a damaged hold (no reason, a bad name) still stops
+reset_state 73; conf manual on; mkdir -p "$T/state/holds"; : > "$T/state/holds/BAD_NAME"
+NOWDATE=2026-03-03 NOWHHMM=12:10 run refresh >/dev/null
+chk "$(head -n 1 "$T/run/restart-block")" "hold stop unknown" "20m-11: a bad name: owner unknown"
+printf "$SIM_BOARD" > "$T/sim.txt"; reset_calls
+NOWDATE=2026-03-03 NOWHHMM=12:11 run now >/dev/null 2>&1
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" && { echo "FAIL: 20m-11: a damaged hold did not stop the install"; fail=1; }
+case $(pctl_reboot) in "1/0/"*"a STOP holds the panel (BAD_NAME: no reason in the file)"*) :;; *) echo "FAIL: 20m-11: tsx-panelctl: $(pctl_reboot)"; fail=1;; esac
+run status | grep -qF 'Only a person ends it: tsx-autoupdate stop-hold clear NAME (NAME as tsx-autoupdate stop-hold list shows it)' || { echo "FAIL: 20m-11: the status names clear unknown"; fail=1; }
+ha .release_summary | grep -q 'stop-hold clear unknown' && { echo "FAIL: 20m-11: the notes name clear unknown"; fail=1; }
+run stop-hold clear BAD_NAME >/dev/null; chk "$?/$(ls "$T/state/holds")" "0/" "20m-11: clear by the file name"
+# a FIFO in the folder: it holds, and no status write and no tsx-panelctl reboot waits on it
+mkfifo "$T/state/holds/fifo"
+# waitfor PID: at most 10 s, then FAIL and kill
+waitfor() {
+	for _ in $(seq 1 100); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
+	if kill -0 "$1" 2>/dev/null; then echo "FAIL: 20m-11: $2 waits on a FIFO hold"; fail=1; kill "$1"; fi
+	wait "$1" 2>/dev/null
+}
+( NOWDATE=2026-03-03 NOWHHMM=12:12 run refresh >/dev/null 2>&1 ) & waitfor $! "the status write"
+chk "$(head -n 1 "$T/run/restart-block")" "hold stop fifo" "20m-11: a FIFO entry holds"
+( pctl_reboot > "$T/pctl-fifo.out" ) & waitfor $! "tsx-panelctl reboot"
+case $(cat "$T/pctl-fifo.out") in "1/0/"*"a STOP holds the panel (fifo: no reason in the file)"*) :;;
+	*) echo "FAIL: 20m-11: tsx-panelctl with a FIFO hold: $(cat "$T/pctl-fifo.out")"; fail=1;; esac
+( run stop-hold list > "$T/list-fifo.out" 2>&1 ) & waitfor $! "stop-hold list"
+grep -qx 'stop-hold fifo set - reason (none)' "$T/list-fifo.out" || { echo "FAIL: 20m-11: list with a FIFO: $(cat "$T/list-fifo.out")"; fail=1; }
+( run stop-hold clear fifo >/dev/null 2>&1 ) & waitfor $! "stop-hold clear"
+chk "$(ls "$T/state/holds")" "" "20m-11: clear of the FIFO entry"
+
+# 20m-12: a status write that runs at the same time as the set never leaves the panel without the block
+reset_state 74; conf manual on; NOWDATE=2026-03-03 NOWHHMM=12:20 run check >/dev/null
+( for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do NOWDATE=2026-03-03 NOWHHMM=12:21 run refresh >/dev/null 2>&1; done ) & RP=$!
+NOWDATE=2026-03-03 NOWHHMM=12:21 run stop-hold set step2 "$REASON" >/dev/null 2>&1; rc=$?
+chk "$rc/$(head -n 1 "$T/run/restart-block")" "0/hold stop step2" "20m-12: set during refresh runs: exit 0 and the block"
+wait $RP
+chk "$(head -n 1 "$T/run/restart-block")" "hold stop step2" "20m-12: the block after the refresh runs"
+unset TSX_FAKE_PRE_UPDATE TSX_FAKE_PRE_UPDATE_PEEK TSX_FAKE_POST_UPDATE TSX_FAKE_POST_UPDATE_FIELDS
+
+# 20m-13: a board without the board step: a STOP writes the block and stops everything; the clear removes the block
+NOWDATE=2026-03-03 NOWHHMM=12:22 run refresh >/dev/null
+chk "$(head -n 1 "$T/run/restart-block")" "hold stop step2" "20m-13: no hook: the STOP block"
+printf "$SIM_BOARD" > "$T/sim.txt"; reset_calls
+NOWDATE=2026-03-03 NOWHHMM=12:23 run now >/dev/null 2>&1
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" && { echo "FAIL: 20m-13: no hook: installed during the STOP"; fail=1; }
+NOWDATE=2026-03-03 NOWHHMM=12:24 run stop-hold clear step2 >/dev/null
+[ -e "$T/run/restart-block" ] && { echo "FAIL: 20m-13: no hook: the block stays after the clear"; fail=1; }
+reset_calls; NOWDATE=2026-03-03 NOWHHMM=12:25 run now >/dev/null 2>&1
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" || { echo "FAIL: 20m-13: no hook: no install after the clear"; fail=1; }
+reset_state 75
+
+# 20n: no way out to the network (the panel's WAN drops every packet: unit 2 in U2-5). apk-tools 3.0.8 then
+# waits 60 s for each address in apk update, and also in apk info -v for a repository with no cached index
+# (measured: AUTOUPDATE-OFFLINE). The fake apk waits NETW seconds for such a call, or the --timeout if it is
+# smaller (TSX_APK_NET_TIMEOUT=TO stands for the 20 s of the panel). The boot makes no network call, apk update
+# is bounded by the timeout, and the run lock is free while apk update waits.
+ms() { "$REALDATE" +%s%3N; }
+NETW=6 TO=2
+OFFLINE_UPD='WARNING: updating and opening https://tsx-aports.example.org/v3.24/common/aarch64/APKINDEX.tar.gz: Operation timed out
+WARNING: updating and opening https://tsx-aports.example.org/v3.24/fake/aarch64/APKINDEX.tar.gz: Operation timed out
+WARNING: updating https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/APKINDEX.tar.gz: Operation timed out
+WARNING: updating https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/APKINDEX.tar.gz: Operation timed out
+v3.24.4-84-ge15f85eaef7 [https://dl-cdn.alpinelinux.org/alpine/v3.24/main]
+v3.24.4-83-g2ae38f2a3d1 [https://dl-cdn.alpinelinux.org/alpine/v3.24/community]
+2 unavailable, 2 stale; 28581 distinct packages available'
+offrun() { APK_NET_WAIT=$NETW TSX_APK_NET_TIMEOUT=$TO APK_UPDATE_RC=4 run "$@"; }
+lockfree() { ( flock -n 9 ) 9>>"$1"; }   # lockfree FILE: 0 = nobody holds FILE now
+reset_opts() { : > "$T/apk.opts"; : > "$T/apk.waits"; : > "$T/apk.nolog"; }
+
+# 20n-0: with the network (no wait), a check runs apk update with --timeout 20 (the panel's value) and apk
+# info -v with --no-network; the simulation as before (no option)
+reset_state 80; conf manual on; reset_opts
+NOWDATE=2026-03-04 NOWHHMM=11:00 run check >/dev/null
+chk "$(sort -u "$T/apk.opts" | tr '\n' ';')" "info -v nonet=1 timeout=none;update nonet=0 timeout=20;upgrade --simulate nonet=0 timeout=none;" "20n-0: the options of a check"
+chk "$(cat "$T/apk.waits")" "" "20n-0: no wait with the network"
+
+# 20n-1: the boot (the init script runs it before the default runlevel goes on) makes no network call
+echo boot-81 > "$T/bootid"; rm -rf "$T/state" "$T/run"; reset_calls; reset_opts
+t0=$(ms); NOWDATE=2026-03-04 NOWHHMM=11:01 offrun boot >/dev/null 2>&1; t1=$(ms)
+chk "$(cat "$T/apk.waits")/$(cat "$T/apk.opts")" "/info -v nonet=1 timeout=none" "20n-1: the boot: apk info -v with --no-network, no wait"
+[ $((t1 - t0)) -lt 1500 ] || { echo "FAIL: 20n-1: the boot took $((t1 - t0)) ms with no network"; fail=1; }
+chk "$(sed -n 's/^running_version //p' "$T/state/fields")" 0.3.5 "20n-1: the boot recorded the running release"
+reset_opts; NOWDATE=2026-03-04 NOWHHMM=11:02 offrun refresh >/dev/null 2>&1
+chk "$(cat "$T/apk.waits")" "" "20n-1: refresh: no wait"
+
+# 20n-2: the tick in the window (auto, idle, packages pending from the old index): apk update waits only the
+# timeout; while it waits, the run lock is free and the apk lock is held; the check says the repositories are
+# unreachable, so nothing installs and nothing restarts
+conf auto on; printf "$SIM_BOARD" > "$T/sim.txt"; printf '%s\n' "$OFFLINE_UPD" > "$T/update.txt"
+reset_calls; reset_opts; : > "$T/tsx-autoupdate.log"
+t0=$(ms); NOWDATE=2026-03-04 NOWHHMM=04:00 offrun >/dev/null 2>&1 & TP=$!
+sleep 1
+lockfree "$T/run/autoupdate.lock" && rl=free || rl=held
+lockfree "$T/run/autoupdate-apk.lock" && al=free || al=held
+wait $TP; t1=$(ms)
+chk "$rl/$al" "free/held" "20n-2: while apk update waits: the run lock is free, the apk lock is held"
+chk "$(cat "$T/apk.waits")" "update waited $TO" "20n-2: apk update waits the timeout, not apk's own"
+d=$((t1 - t0)); [ $d -ge $((TO * 1000)) ] && [ $d -lt $((TO * 1000 + 2500)) ] || { echo "FAIL: 20n-2: the tick took $d ms (timeout $TO s, apk's own wait $NETW s)"; fail=1; }
+chk "$(sed -n 's/^repo_blocked //p' "$T/state/fields")/$(jf "$T/run/update.json" .pending_count)" "1/2" "20n-2: unreachable (blocked), two pending from the old index"
+jf "$T/run/update.json" .repo_warning | grep -q 'repository unreachable (https://dl-cdn.alpinelinux.org/alpine/v3.24/community, https://dl-cdn.alpinelinux.org/alpine/v3.24/main); not installing' || { echo "FAIL: 20n-2: repo_warning '$(jf "$T/run/update.json" .repo_warning)'"; fail=1; }
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" && { echo "FAIL: 20n-2: installed with no network"; fail=1; }
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20n-2: restarted with no network"; fail=1; }
+grep -q 'install: not installing: .*repository unreachable' "$T/tsx-autoupdate.log" || { echo "FAIL: 20n-2: no 'not installing' line"; fail=1; }
+chk "$(grep -c 'APKINDEX.tar.gz: Operation timed out$' "$T/tsx-autoupdate.log")" 4 "20n-2: the output of apk update is in the log (written under the run lock)"
+grep -q 'update ' "$T/apk.nolog" 2>/dev/null || { echo "FAIL: 20n-2: apk update without --no-logfile (apk would write /var/log/apk.log outside the run lock)"; fail=1; }
+lockfree "$T/run/autoupdate.lock" && lockfree "$T/run/autoupdate-apk.lock" || { echo "FAIL: 20n-2: a lock is still held after the tick"; fail=1; }
+
+# 20n-3: a program that needs the run lock (step 2 of uc-pxx) takes it at once while the tick's apk update
+# waits; the tick then skips its locked part (no simulation, no status write, no install) and writes nothing to
+# the log while that program holds the lock (step 2's data migrate copies /var/log): the skip goes to stderr
+reset_calls; reset_opts; : > "$T/tsx-autoupdate.log"; rm -f "$T/holder"
+lc0=$(sed -n 's/^last_check //p' "$T/state/fields")
+NOWDATE=2026-03-04 NOWHHMM=04:15 offrun >/dev/null 2>"$T/tick.err" & TP=$!
+sleep 1
+( flock -n 9 && { echo "got $(cksum < "$T/tsx-autoupdate.log")" > "$T/holder"; sleep 3; echo "end $(cksum < "$T/tsx-autoupdate.log")" >> "$T/holder"; } ) 9>>"$T/run/autoupdate.lock" & HP=$!
+wait $TP
+chk "$(sed -n 's/^got .*/got/p' "$T/holder" 2>/dev/null)" got "20n-3: the run lock was taken at once while apk update waited"
+grep -q 'another run is active (.*/autoupdate.lock)' "$T/tick.err" || { echo "FAIL: 20n-3: no skip line on stderr: $(cat "$T/tick.err")"; fail=1; }
+wait $HP
+chk "$(sed -n 's/^end //p' "$T/holder")" "$(sed -n 's/^got //p' "$T/holder")" "20n-3: no log write while the program held the run lock"
+chk "$(grep -c 'tick skipped' "$T/tsx-autoupdate.log")" 0 "20n-3: no skip line in the log after the apk update"
+grep -q '^APK upgrade' "$T/apk.calls" && { echo "FAIL: 20n-3: the tick ran its locked part while the run lock was held"; fail=1; }
+chk "$(sed -n 's/^last_check //p' "$T/state/fields")" "$lc0" "20n-3: no status write by the skipped tick"
+
+# 20n-4: Install (now) and the check of the init script while a tick's apk update waits: both skip at once
+# (one apk update at a time), status 0; post-update by hand still runs (it takes only the run lock)
+reset_calls; reset_opts; : > "$T/tsx-autoupdate.log"
+NOWDATE=2026-03-04 NOWHHMM=04:30 offrun >/dev/null 2>&1 & TP=$!
+sleep 1
+t0=$(ms); NOWDATE=2026-03-04 NOWHHMM=04:30 offrun now >/dev/null 2>&1; r1=$?
+NOWDATE=2026-03-04 NOWHHMM=04:30 offrun check >/dev/null 2>&1; r2=$?; t1=$(ms)
+NOWDATE=2026-03-04 NOWHHMM=04:30 offrun post-update >/dev/null 2>&1; r3=$?
+wait $TP
+chk "$r1/$r2/$r3" "0/0/0" "20n-4: now and check skip with status 0; post-update runs"
+[ $((t1 - t0)) -lt 1500 ] || { echo "FAIL: 20n-4: the skips took $((t1 - t0)) ms"; fail=1; }
+chk "$(grep -c 'another tsx-autoupdate run is active (.*/autoupdate-apk.lock): \(now\|check\) skipped' "$T/tsx-autoupdate.log")" 2 "20n-4: two skip lines (the apk lock)"
+chk "$(grep -c '^update' "$T/apk.opts")" 1 "20n-4: one apk update"
+
+# 20n-5: a tick while another run holds the run lock (an install, a board step, step 2): no apk update at all
+reset_calls; reset_opts; : > "$T/tsx-autoupdate.log"
+( flock -x 9; sleep 3 ) 9>>"$T/run/autoupdate.lock" & HP=$!; sleep 0.5
+NOWDATE=2026-03-04 NOWHHMM=04:45 offrun >/dev/null 2>&1; r1=$?
+chk "$r1/$(wc -l < "$T/apk.calls")" "0/0" "20n-5: the tick skips before apk update"
+chk "$(grep -c 'another tsx-autoupdate run is active (.*/autoupdate.lock): tick skipped' "$T/tsx-autoupdate.log")" 1 "20n-5: the skip line"
+wait $HP
+
+# 20n-5b: check takes the run lock for its state part: it skips (no apk update, no status write) while another
+# run holds it, and a check after the probe skips without a log write
+reset_calls; reset_opts; : > "$T/tsx-autoupdate.log"; lc0=$(sed -n 's/^last_check //p' "$T/state/fields")
+( flock -x 9; sleep 2 ) 9>>"$T/run/autoupdate.lock" & HP=$!; sleep 0.5
+NOWDATE=2026-03-04 NOWHHMM=04:46 offrun check >/dev/null 2>&1; r1=$?
+chk "$r1/$(wc -l < "$T/apk.calls")/$(sed -n 's/^last_check //p' "$T/state/fields")" "0/0/$lc0" "20n-5b: check skips while the run lock is held"
+wait $HP
+reset_calls; : > "$T/tsx-autoupdate.log"
+NOWDATE=2026-03-04 NOWHHMM=04:47 offrun check >/dev/null 2>"$T/check.err" & TP=$!; sleep 1
+( flock -n 9 && sleep 3 ) 9>>"$T/run/autoupdate.lock" & HP=$!
+wait $TP
+chk "$(wc -c < "$T/tsx-autoupdate.log")/$(grep -c 'another run is active' "$T/check.err")" "0/1" "20n-5b: a check after its apk update skips on stderr, no log write"
+wait $HP
+
+# 20n-7: run_locked takes the run lock before it lets the apk lock go (a window with neither lock would let a
+# second apk update start while this run installs)
+fn=$(sed -n '/^run_locked() {/,/^}/p' "$BIN")
+fl=$(printf '%s\n' "$fn" | grep -n 'flock -n 8' | head -n 1 | cut -d: -f1)
+el=$(printf '%s\n' "$fn" | grep -n 'exec 9>&-' | head -n 1 | cut -d: -f1)
+[ -n "$fl" ] && [ -n "$el" ] && [ "$fl" -lt "$el" ] || { echo "FAIL: 20n-7: run_locked lets fd 9 go before the run lock (flock line $fl, exec line $el)"; fail=1; }
+
+# 20n-6: a STOP hold set while the tick's apk update waits: it is set at once (no lock), and the tick then
+# installs nothing and restarts nothing; with the network back, still nothing until the clear
+reset_calls; reset_opts; : > "$T/update.txt"
+NOWDATE=2026-03-04 NOWHHMM=04:50 offrun >/dev/null 2>&1 & TP=$!
+sleep 1
+NOWDATE=2026-03-04 NOWHHMM=04:50 run stop-hold set step2 "offline test" >/dev/null 2>&1; r1=$?
+wait $TP
+chk "$r1/$(head -n 1 "$T/run/restart-block")" "0/hold stop step2" "20n-6: the STOP is set during the apk update"
+NOWDATE=2026-03-04 NOWHHMM=04:51 run >/dev/null 2>&1
+grep -qE '^APK upgrade( --force-missing-repositories)?$' "$T/apk.calls" && { echo "FAIL: 20n-6: installed during the STOP"; fail=1; }
+grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20n-6: restarted during the STOP"; fail=1; }
+chk "$(head -n 1 "$T/run/restart-block")" "hold stop step2" "20n-6: the block stays"
+NOWDATE=2026-03-04 NOWHHMM=04:52 run stop-hold clear step2 >/dev/null
+reset_state 82; conf auto on
 
 # ---- 14: no Chromium call at all ------------------------------------------------
 grep -qi chromium "$T/apk.calls" "$T/calls" "$T/tsx-autoupdate.log" && { echo "FAIL: 14: a Chromium call or log line"; fail=1; }
-grep -q '^APK-FD8.*autoupdate.lock' "$T/fd8.log" 2>/dev/null && { echo "FAIL: 14: apk upgrade got the descriptor of the lock"; fail=1; }
+grep -q '^APK-FD8 .*autoupdate.lock' "$T/fd8.log" 2>/dev/null && { echo "FAIL: 14: apk upgrade got the descriptor of the lock"; fail=1; }
+grep -qE '^APK-FD[89].*autoupdate(-apk)?\.lock' "$T/fd8.log" 2>/dev/null && { echo "FAIL: 14: apk update or upgrade got a lock descriptor: $(grep -E 'autoupdate(-apk)?\.lock' "$T/fd8.log" | sort -u)"; fail=1; }
 
-[ $fail = 0 ] && echo "PASS tsx-autoupdate flow (check/install/window/idle/status/healthcheck/repositories/kernel/new packages/panel app/board hooks)"
+[ $fail = 0 ] && echo "PASS tsx-autoupdate flow (check/install/window/idle/status/healthcheck/repositories/kernel/new packages/panel app/board hooks/STOP holds)"
 exit $fail

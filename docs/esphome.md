@@ -7,6 +7,10 @@ The panel is one ESPHome device in Home Assistant. The `VOICE` setting selects t
 | `off` | `tsx-esphome` | `ha/voice/shim/tsx_panel/esphome_server.py` |
 | `on` | `tsx-voice` | The voice satellite (linux-voice-assistant) with the shim `ha/voice/shim/tsx_lva`. It serves the panel entities and the satellite entities. |
 
+## Network address and mDNS
+
+Both services listen on all IPv4 addresses (`0.0.0.0`, port 6053) and announce the device over mDNS (`_esphomelib._tcp`). The record holds the current IPv4 addresses of the interface of the default route (`IFACE=` selects another interface). When the default route goes away, the interface of the last default route counts. A network without a default route needs `IFACE=`. A panel that starts before its DHCP lease announces nothing until it has an address. It never announces `0.0.0.0`. When the address changes or goes away, the service replaces or withdraws the record at its next check (every 5 seconds). `HOST=` makes the service listen on and announce that one address only. The code is `ha/voice/shim/tsx_panel/mdns.py`, and the test is `tests/esphome-mdns-check.py`.
+
 ## Device information
 
 Both services send the same device information to Home Assistant. The device page does not change with `VOICE`. Only the voice feature flags differ (see "Voice features").
@@ -68,6 +72,8 @@ The kiosk panels (this device) and the panel app ([panel-app.md](panel-app.md)) 
 
 The Backlight number is the percent of the brightness slider on every family, with the scale of the overlay (`tsx-level.h`): a square for a backlight with more than 64 steps. `tsx-panelctl` maps it to the level of `tsx-idled` (`brightness-pct`, `get backlight-pct`). Before 0.3.4 the number of a kiosk panel had the raw backlight steps.
 
+On a panel with a light sensor, the Backlight number and the Auto brightness switch show one state. A Backlight value is a manual level: it also turns Auto brightness off (`AUTO_BRIGHTNESS=off` in panel.conf, the same as the switch). Auto brightness on removes the manual level, and the backlight follows the light again. The slider of the overlay is a step on top of the automatic level and leaves the switch on. See [adaptive-brightness.md](adaptive-brightness.md#a-fixed-level-and-the-automatic-brightness).
+
 A setting that Home Assistant changes goes through `tsx-config set` and `tsx-config apply`, so it stays after a reboot. The live states act at once, as the overlay does. The secrets and the settings of the system (the SSH key, the root password, the update source, the reinstall) are not entities. They stay on the setup page, behind its login ([setup.md](setup.md)).
 
 ## Sensor rate
@@ -112,7 +118,7 @@ The switch "Dark mode" (object id `dark_mode`, icon `mdi:theme-light-dark`, MQTT
 
 - A change sends `dark-mode on` or `dark-mode off` to `tsx-panelctl`. It saves `KIOSK_DARK` in `panel.conf` with `tsx-config set` and `tsx-config apply`.
 - The browser reads the flags at its start. So `tsx-panelctl` restarts the kiosk service when the value changes. The page loads again, dark or light.
-- `tsx-panelctl get dark-mode` reads the value from `/run/tsx/kiosk.conf`, else from `/etc/kiosk.conf`. The shim asks again only when one of the two files changed.
+- `tsx-panelctl get dark-mode` reads the value from `/run/tsx/kiosk.conf`, else from `/etc/kiosk.conf`, else from the defaults file of `kiosk.conf`. The shim asks again only when one of the two files in `/run/tsx` and `/etc` changed.
 - A value that Home Assistant sets shows at once. The shim and `tsx-mqtt` hold it for 10 seconds, as for the update settings.
 - `tsx-mqtt` announces the switch only where `tsx-panelctl has dark-mode` is true. It clears an older discovery topic on other panels.
 

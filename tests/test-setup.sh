@@ -80,7 +80,7 @@ grep -q '^command_user="tsx-setup:tsx-setup"$' "$HERE/setup/etc/init.d/tsx-setup
 grep -q 'checkpath -f -o tsx-setup:tsx-setup .*/var/log/tsx-setupd.log' "$HERE/setup/etc/init.d/tsx-setupd" \
 	&& ok "init.d/tsx-setupd gives tsx-setup its own log file (supervise-daemon opens it as that user)" \
 	|| bad "init.d/tsx-setupd: no tsx-setup-owned /var/log/tsx-setupd.log (the daemon exits 1 on the panel)"
-for k in $(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$HERE/setup/etc/tsx/setup.conf"); do
+for k in $(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$HERE/setup/usr/local/share/tsx/defaults/setup.conf"); do
 	grep -q "\"$k\"" "$SETUPD" \
 		&& ok "setup.conf key $k is read by tsx-setupd" \
 		|| bad "setup.conf key $k is not read by tsx-setupd (a dead knob)"
@@ -324,6 +324,7 @@ start_helper() {
 	TSX_APPLY_PREFIX="$T/prefix" TSX_STATE_DIR="$T/state" \
 	TSX_SETUP_HELPER_REQ="${2:-$RUNDIR/setup-helper}" TSX_SETUP_HELPER_RESP="${3:-$RUNDIR/setup-helper.resp}" \
 	TSX_CHPASSWD_BIN="$T/bin/chpasswd" TSX_SHADOW_FILE="$T/shadow" TSX_RCSERVICE_BIN="$T/bin/rc-service" TSX_PANELCTL_BIN="$T/bin/tsx-panelctl" \
+	TSX_SETUP_CONF="$T/setup.conf" TSX_KIOSK_CONF="$T/kiosk.conf" \
 		busybox sh "$HELPER" >> "$log" 2>&1 &
 	HPID=$!
 	for _ in $(seq 1 100); do
@@ -814,6 +815,9 @@ rm -f "$RUNDIR/hw.conf"
 echo "== settings that the page sends for the light sensor =="
 out=$(call GET /setup); page=$(body_of "$out")
 case "$page" in *'id="sensors-wrap"'*'name="AUTO_BRIGHTNESS"'*'name="ALS_SCALE"'*) ok "the page has the Sensors section with AUTO_BRIGHTNESS and ALS_SCALE";; *) bad "no Sensors section";; esac
+# The default of ALS_SCALE is the board's (4 on the UC-P10, 1 elsewhere), not a fixed 1.
+case "$page" in *'name="ALS_SCALE"'*'placeholder="(default of the unit)"'*) ok "ALS_SCALE: the placeholder says the default of the unit";; *) bad "ALS_SCALE placeholder";; esac
+case "$page" in *'(default: 1)'*) bad "the page still says (default: 1)";; *) ok "no fixed (default: 1) on the page";; esac
 out=$(submit '{"KIOSK_URL":"https://ha.example.org/lovelace/0","HA_LOGIN_METHOD":"token","ALS_SCALE":"abc"}')
 [ "$(jget errors.ALS_SCALE <<<"$(body_of "$out")")" != "" ] && ok "a bad ALS_SCALE is rejected" || bad "ALS_SCALE abc accepted: $out"
 out=$(submit '{"KIOSK_URL":"https://ha.example.org/lovelace/0","HA_LOGIN_METHOD":"token","AUTO_BRIGHTNESS":"maybe"}')
@@ -887,19 +891,21 @@ echo "== tsx-kiosk-url: unconfigured always shows setup =="
 R=$(TSX_SETUP_CONF="$T/setup.conf" TSX_RUN_DIR="$RUNDIR" busybox sh "$KIOSKURL" "")
 [ "$R" = "http://127.0.0.1:$PORT/setup" ] && ok "empty KIOSK_URL -> setup page" || bad "empty KIOSK_URL did not trigger setup: $R"
 
-# ---- 9. a URL only in /etc/kiosk.conf (install --kiosk-url, no panel.conf) is configured too
-echo "== is_configured: panel.conf KIOSK_URL, else /etc/kiosk.conf's =="
-isconf() {  # isconf PANEL_CONF_URL KIOSK_CONF_TEXT -> True/False
+# ---- 9. a page URL does not make the panel configured: only the marker does
+echo "== is_configured: the marker setup-done (through the helper), never a page URL =="
+isconf() {  # isconf PANEL_CONF_URL KIOSK_CONF_TEXT SETUP_STATE_ANSWER -> True/False
 	printf '%s\n' "$2" > "$T/kiosk-ic.conf"
 	TSX_KIOSK_CONF="$T/kiosk-ic.conf" TSX_SETUP_CONF="$T/setup.conf" TSX_RUN_DIR="$T/ic-run" TSX_SETUP_NO_ZEROCONF=1 \
 		python3 -c 'import sys, importlib.machinery as m
 d = m.SourceFileLoader("setupd", sys.argv[1]).load_module()
-d.tcfg_show = lambda: {"KIOSK_URL": sys.argv[2]} if sys.argv[2] else {}
-print(d.is_configured())' "$SETUPD" "$1" 2>/dev/null
+d.helper_call = lambda line, timeout=None: (True, sys.argv[3]) if line == "setup-state" else (True, "KIOSK_URL=" + sys.argv[2] if sys.argv[2] else "")
+print(d.is_configured())' "$SETUPD" "$1" "$3" 2>/dev/null
 }
-[ "$(isconf "" 'KIOSK_URL=""')" = False ] && ok "no URL anywhere: unconfigured" || bad "no URL anywhere should be unconfigured"
-[ "$(isconf "" 'KIOSK_URL="https://ha.example.org"')" = True ] && ok "URL only in /etc/kiosk.conf: configured (LAN setup closed)" || bad "a kiosk.conf URL left the panel unconfigured (LAN setup open while the kiosk shows HA)"
-[ "$(isconf "https://ha.example.org" '# KIOSK_URL="https://x.example.org"')" = True ] && ok "panel.conf URL: configured" || bad "panel.conf URL should be configured"
+[ "$(isconf "" 'KIOSK_URL=""' open)" = False ] && ok "no URL anywhere, no marker: unconfigured" || bad "no URL anywhere should be unconfigured"
+[ "$(isconf "" 'KIOSK_URL="https://ha.example.org"' open)" = False ] && ok "URL only in /etc/kiosk.conf, no marker: unconfigured" || bad "a kiosk.conf URL made the panel configured"
+[ "$(isconf "https://ha.example.org" '' open)" = False ] && ok "panel.conf URL, no marker: unconfigured" || bad "a panel.conf URL made the panel configured"
+[ "$(isconf "" '' done)" = True ] && ok "the marker, no URL: configured" || bad "the marker should make the panel configured"
+[ -e "$T/setup-done" ] && ok "the saves above wrote the marker setup-done next to panel.conf" || bad "no marker after the saves: $(ls "$T")"
 
 # ---- 10. the fields per package: the base page, and the plugin of tsx-ha -------
 echo "== the setup page of the base has no Home Assistant, MQTT or voice field =="
@@ -951,6 +957,16 @@ HAKEYS_AFTER=$(grep -E '^(HA_LOGIN_METHOD|HA_TOKEN|MQTT_HOST|MQTT_PORT|VOICE|WAK
 [ "$HAKEYS_BEFORE" = "$HAKEYS_AFTER" ] && grep -q '^MQTT_HOST="192.0.2.7"$' "$CONF" && ok "base: the keys of the Home Assistant layer are not written or changed" || bad "base submit touched HA keys: $HAKEYS_AFTER"
 out=$(submit '{"KIOSK_URL":""}')
 [ "$(jget errors.KIOSK_URL <<<"$(body_of "$out")")" = "the page URL is required" ] && ok "base: the URL message does not name Home Assistant" || bad "base URL message: $(body_of "$out")"
+# the hints of the base system (a kiosk or console profile, no tsx-ha) name no Home Assistant
+out=$(call GET /setup); page=$(body_of "$out")
+for want in 'Manual never installs by itself: an install then needs the command tsx-autoupdate now (SSH).' \
+	'These controls act at once, like the overlay of the panel. The times' 'On: pages use the dark color scheme, and the page starts dark.'; do
+	case "$page" in *"$want"*) ok "base page has the hint: $want";; *) bad "base page lacks the hint: $want";; esac
+done
+for nowant in 'Manual only shows the update in Home Assistant' 'the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
+	case "$page" in *"$nowant"*) bad "base page names Home Assistant: $nowant";; *) ok "base page has no hint '$nowant'";; esac
+done
+case "$page" in *'@@'*) bad "base page has a slot left";; *) ok "base page: every slot is filled";; esac
 kill "$SETUPD2_PID" 2>/dev/null; wait "$SETUPD2_PID" 2>/dev/null
 PORT=$PORT_HA
 TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_RUN_DIR="$RUNDIR" TSX_ZONEINFO_DIR="$T/zoneinfo" \
@@ -962,7 +978,8 @@ for _ in $(seq 1 50); do grep -q "listening on" "$T/setupd3.log" 2>/dev/null && 
 
 echo "== the page with the plugin of tsx-ha has the Home Assistant fields too =="
 out=$(call GET /setup); page=$(body_of "$out")
-for want in 'name="HA_LOGIN_METHOD"' 'name="HA_TOKEN"' 'name="VOICE"' 'name="WAKE_WORD"' 'name="MQTT_HOST"' 'name="MQTT_PASSWORD"' 'id="discover-btn"' 'Save and open Home Assistant' 'name="PANEL_NAME"' 'name="KERNEL_FLAVOR"'; do
+for want in 'name="HA_LOGIN_METHOD"' 'name="HA_TOKEN"' 'name="VOICE"' 'name="WAKE_WORD"' 'name="MQTT_HOST"' 'name="MQTT_PASSWORD"' 'id="discover-btn"' 'Save and open Home Assistant' 'name="PANEL_NAME"' 'name="KERNEL_FLAVOR"' \
+	'Manual only shows the update in Home Assistant. Install in Home Assistant works in both modes.' 'like the overlay of the panel and the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
 	case "$page" in *"$want"*) ok "ha page has $want";; *) bad "ha page lacks $want";; esac
 done
 case "$page" in *'@@'*|*'SLOT'*) bad "ha page has a slot left";; *) ok "ha page: every slot is filled";; esac
@@ -985,7 +1002,7 @@ haurl() {  # PLUGIN_DIR SHOWN_JSON
 	TSX_SETUP_PLUGIN_DIR="$1" TSX_SETUP_KIOSK=on TSX_KIOSK_CONF="$T/hu-kiosk.conf" TSX_SETUP_CONF="$T/setup.conf" \
 	TSX_RUN_DIR="$T/hu-run" python3 -c 'import json, sys, importlib.machinery as m
 d = m.SourceFileLoader("setupd", sys.argv[1]).load_module()
-print(d.HA_PLUGIN, d.load_conf(d.KIOSK_CONF_PATH).get("KIOSK_URL"), d.ha_url_from(json.loads(sys.argv[2])))' "$SETUPD" "$2" 2>>"$T/haurl.err"
+print(d.HA_PLUGIN, d.kiosk_conf_get("KIOSK_URL"), d.ha_url_from(json.loads(sys.argv[2])))' "$SETUPD" "$2" 2>>"$T/haurl.err"
 }
 HAPLUG=$(dirname "$(P usr/local/share/tsx/setup.d/ha.py)")
 r=$(haurl "$T/hu-none" '{}')

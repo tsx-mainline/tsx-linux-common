@@ -18,6 +18,8 @@ command -v busybox >/dev/null 2>&1 || { echo "SKIPPED test-panelctl: no busybox 
 T=$(mktemp -d); PID=
 trap '[ -n "$PID" ] && kill "$PID" 2>/dev/null; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 mkdir -p "$T/run" "$T/bin"
+# The STOP holds of tsx-autoupdate: a folder of this test, never the host's /var/lib/tsx/autoupdate.
+export TSX_AUTOUPDATE_STATE_DIR="$T/au"
 # the backlight's top level as tsx-idled reports it (tsx-panelctl's range)
 printf 'level 17\nmax 31\n' > "$T/run/brightness.state"
 N=0 F=0
@@ -271,7 +273,7 @@ rm -f "$T/run/als.state"; $PCTL get lux >/dev/null 2>&1 && bad "get lux with no 
 printf 'raw 12.50\nreport 12.5\nauto on\n' > "$T/run/als.state"
 printf '#!/bin/sh\n' > "$T/als.conf"; : > "$T/bin/tsx-ledbar-none"; chmod +x "$T/bin/tsx-ledbar-none"
 # the keys: a `button` line in the board layer. buttons.conf is the template of this repo (no keys).
-cp "$HERE/../buttons/etc/tsx/buttons.conf" "$T/buttons.conf"; printf '# board layer\nbutton prog1 KEY_PROG1 led=1\n' > "$T/buttons-board.conf"
+cp "$HERE/../buttons/usr/local/share/tsx/defaults/buttons.conf" "$T/buttons.conf"; printf '# board layer\nbutton prog1 KEY_PROG1 led=1\n' > "$T/buttons-board.conf"
 mkdir -p "$T/asound/FakeCard" "$T/nfc/nfc0"; printf 'count 0\nlast -\n' > "$T/run/nfc.state"
 for h in ledbar keypad keyleds als sound presence usbpower poe nfc; do $PCTL has $h && ok "has $h: yes" || bad "has $h: no"; done
 # has keypad reads the `button` lines: the board layer alone, buttons.conf alone, and not the template
@@ -281,7 +283,7 @@ printf '#button hidden KEY_PROG1\n' >> "$T/buttons.conf"
 $PCTL has keypad >/dev/null 2>&1; [ $? = 1 ] && ok "has keypad: a commented button line does not count" || bad "has keypad: counted a commented line"
 printf '  button prog2 KEY_PROG2\n' >> "$T/buttons.conf"
 $PCTL has keypad && ok "has keypad: yes with a button line in buttons.conf only" || bad "has keypad: no with a button line in buttons.conf"
-printf 'button prog1 KEY_PROG1 led=1\n' > "$T/buttons-board.conf"; cp "$HERE/../buttons/etc/tsx/buttons.conf" "$T/buttons.conf"
+printf 'button prog1 KEY_PROG1 led=1\n' > "$T/buttons-board.conf"; cp "$HERE/../buttons/usr/local/share/tsx/defaults/buttons.conf" "$T/buttons.conf"
 # has keyleds reads "leds yes" of buttons.state
 printf 'leds no\nled 128 day\n' > "$T/run/buttons.state"
 $PCTL has keyleds >/dev/null 2>&1; [ $? = 1 ] && ok "has keyleds: exit 1 with leds no" || bad "has keyleds: yes with leds no"
@@ -477,6 +479,58 @@ send "brightness-pct 0"; send "brightness-pct 101"; send "brightness-pct 5 extra
 [ ! -e "$T/run/brightness" ] && [ "$(grep -c 'rejected:' "$T/panelctl.log")" = $((r0 + 5)) ] && ok "5 bad brightness-pct lines rejected" || bad "bad brightness-pct lines"
 printf 'level 17\nmax 31\n' > "$T/run/brightness.state"
 
+echo "== a fixed level and the automatic brightness: the switch shows what the glass shows =="
+# The light service as the switch reaches it: "auto on|off" logs the call
+# and changes the auto line of als.state: a light service in shell at once
+# (for example the xx60), a board daemon after the reload of tsx-config apply.
+cat > "$T/bin/tsx-als" <<EOF
+#!/bin/sh
+echo "tsx-als \$*" >> "$T/cmds.log"
+[ "\$1" = auto ] && sed -i "s/^auto .*/auto \$2/" "$T/run/als.state"
+exit 0
+EOF
+chmod +x "$T/bin/tsx-als"
+printf 'level 2400\nbase 2400\noffset 0\noverride 0\nmax 4095\nmin 1\n' > "$T/run/brightness.state"
+printf 'raw 900.00\nreport 900\nauto on\n' > "$T/run/als.state"
+rm -f "$T/run/brightness"; echo 300 > "$T/run/brightness-offset"; : > "$T/cmds.log"
+send "brightness-pct 1"
+[ "$(cat "$T/run/brightness" 2>/dev/null)" = 1 ] && ok "brightness-pct 1 writes the fixed level 1" || bad "brightness-pct 1: '$(cat "$T/run/brightness" 2>/dev/null)'"
+[ "$(cat "$T/cmds.log")" = "tsx-als auto off" ] && ok "brightness-pct with auto on runs tsx-als auto off (the path of the switch)" || bad "brightness-pct, auto on: '$(cat "$T/cmds.log")'"
+[ "$($PCTL get als-auto)" = off ] && ok "get als-auto (the Home Assistant switch): off after a fixed level" || bad "als-auto after brightness-pct: $($PCTL get als-auto)"
+[ ! -e "$T/run/brightness-offset" ] && ok "the fixed level removes the offset" || bad "offset left next to the fixed level: $(cat "$T/run/brightness-offset")"
+: > "$T/cmds.log"
+send "brightness-pct 60"; send "brightness 2000"
+[ ! -s "$T/cmds.log" ] && [ "$(cat "$T/run/brightness")" = 2000 ] && ok "with auto off already, brightness-pct and brightness run no tsx-als" || bad "auto off: '$(cat "$T/cmds.log")', level $(cat "$T/run/brightness")"
+echo 40 > "$T/run/brightness-offset"
+send "als auto on"
+[ ! -e "$T/run/brightness" ] && [ ! -e "$T/run/brightness-offset" ] && ok "als auto on removes the fixed level and the offset" || bad "als auto on left: $(cd "$T/run" && ls brightness brightness-offset 2>/dev/null | tr '\n' ' ')"
+[ "$(cat "$T/cmds.log")" = "tsx-als auto on" ] && [ "$($PCTL get als-auto)" = on ] && ok "als auto on runs tsx-als auto on" || bad "als auto on: '$(cat "$T/cmds.log")'"
+# the state of unit 2 on 2026-11-21: auto on, and a fixed level from before this change
+echo 16 > "$T/run/brightness"; : > "$T/cmds.log"
+send "als auto on"
+[ ! -e "$T/run/brightness" ] && ok "als auto on with auto on already: the old fixed level goes" || bad "als auto on kept the old fixed level"
+send "brightness-offset 120"
+[ "$(cat "$T/run/brightness-offset" 2>/dev/null)" = 120 ] && [ "$($PCTL get als-auto)" = on ] && [ "$(grep -c 'auto off' "$T/cmds.log")" = 0 ] \
+	&& ok "the slider (brightness-offset) with auto on: an offset, the switch stays on" || bad "offset with auto on: $(cat "$T/run/brightness-offset" 2>/dev/null), $($PCTL get als-auto)"
+send "als auto off"
+[ "$(cat "$T/run/brightness-offset" 2>/dev/null)" = 120 ] && [ "$($PCTL get als-auto)" = off ] && ok "als auto off: as before (only the light service)" || bad "als auto off"
+# a panel with a sensor and no als.state (the light service has not started):
+# the fixed level still turns the setting off
+send "als auto on"; rm -f "$T/run/als.state"; printf 'ALS_AUTO=1\n' > "$T/als.conf"; : > "$T/cmds.log"
+env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run" TSX_ALS_CONF="$T/als.conf" TSX_PANELCTL_ONESHOT=1 TSX_PANELCTL="$T/oneshot.fifo" \
+	busybox sh "$SCRIPT" > "$T/oneshot.log" 2>&1 &
+os=$!; for _ in $(seq 1 20); do [ -p "$T/oneshot.fifo" ] && grep -q "listening on" "$T/oneshot.log" && break; sleep 0.1; done
+echo "brightness-pct 30" > "$T/oneshot.fifo"; wait $os
+grep -qx 'tsx-als auto off' "$T/cmds.log" && ok "a sensor without als.state: brightness-pct still runs tsx-als auto off" || bad "no als.state: '$(cat "$T/cmds.log")'"
+# a panel without a sensor: nothing for the light service
+rm -f "$T/als.conf" "$T/run/brightness"; : > "$T/cmds.log"
+send "brightness-pct 30"; echo 5 > "$T/run/brightness-offset"; send "als auto on"
+[ -e "$T/run/brightness" ] && [ -e "$T/run/brightness-offset" ] && ! grep -q 'auto off' "$T/cmds.log" \
+	&& ok "a panel without a light sensor: brightness-pct runs no tsx-als auto off, als auto on removes nothing" || bad "no sensor: '$(cat "$T/cmds.log")'"
+rm -f "$T/run/brightness" "$T/run/brightness-offset"
+printf '#!/bin/sh\necho "tsx-als $*" >> "%s/cmds.log"\n' "$T" > "$T/bin/tsx-als"
+printf 'level 17\nmax 31\n' > "$T/run/brightness.state"
+
 echo "== dim-timeout and dim-level: panel.conf through tsx-config =="
 : > "$T/cmds.log"
 send "dim-timeout 45"; send "dim-level 30"
@@ -597,9 +651,11 @@ echo "rc-service \$*" >> "$T/dcmds.log"
 exit 0
 EOF
 chmod +x "$T/dbin/tsx-config" "$T/dbin/rc-service"
+# the defaults file of tsx-kiosk (its presence is "this panel has a kiosk") and the user file
+mkdir -p "$T/defaults"; printf '# kiosk\nKIOSK_URL=""\nKIOSK_DARK=off\n' > "$T/defaults/kiosk.conf"
 printf '# kiosk\nKIOSK_URL=""\nKIOSK_DARK=off\n' > "$T/kiosk.conf"
 : > "$T/dcmds.log"; rm -f "$T/dark.val" "$T/run5/kiosk.conf"
-DENV=(env PATH="$T/dbin:$PATH" TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/kiosk.conf" TSX_CONFIG_BIN="$T/dbin/tsx-config" TSX_RC_SERVICE="$T/dbin/rc-service"
+DENV=(env PATH="$T/dbin:$PATH" TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/kiosk.conf" TSX_DEFAULTS_DIR="$T/defaults" TSX_CONFIG_BIN="$T/dbin/tsx-config" TSX_RC_SERVICE="$T/dbin/rc-service"
 	TSX_PANEL_APP_STATE="$T/run5/panel-app.state" TSX_IDLED_STATE="$T/idled.state")
 dpc() { "${DENV[@]}" busybox sh "$SCRIPT" "$@"; }
 dstart() { # the daemon. exec makes $DPID the daemon itself, so that dstop kills it
@@ -660,10 +716,15 @@ mkdir -p "$T/proc/4243"; printf 'pid 4243\nstarted 1\n' > "$T/run5/panel-app.sta
 TSX_PROC_DIR="$T/proc" dpc has dark-mode 2>/dev/null && bad "has dark-mode while the panel app runs" || ok "has dark-mode is false while the panel app runs (its process exists)"
 TSX_PROC_DIR="$T/proc" dpc get dark-mode >/dev/null 2>&1 && bad "get dark-mode while the panel app runs" || ok "get dark-mode fails while the panel app owns the screen"
 rm -rf "$T/proc/4243" "$T/run5/panel-app.state"
-env TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/no-such-kiosk.conf" busybox sh "$SCRIPT" has dark-mode \
-	&& bad "has dark-mode without kiosk.conf" || ok "a panel with no kiosk.conf (the panel app): no dark-mode"
-env TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/no-such-kiosk.conf" busybox sh "$SCRIPT" state | grep -q '^dark-mode' \
-	&& bad "state lists dark-mode without kiosk.conf" || ok "state lists no dark-mode without kiosk.conf"
+env TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/kiosk.conf" TSX_DEFAULTS_DIR="$T/no-defaults" busybox sh "$SCRIPT" has dark-mode \
+	&& bad "has dark-mode without the defaults of kiosk.conf" || ok "a panel with no defaults file of kiosk.conf (the panel app): no dark-mode, also with an old user file"
+env TSX_RUN_DIR="$T/run5" TSX_KIOSK_CONF="$T/kiosk.conf" TSX_DEFAULTS_DIR="$T/no-defaults" busybox sh "$SCRIPT" state | grep -q '^dark-mode' \
+	&& bad "state lists dark-mode without the defaults of kiosk.conf" || ok "state lists no dark-mode without the defaults of kiosk.conf"
+# no user file at all: the value of the defaults
+rm -f "$T/kiosk.conf" "$T/run5/kiosk.conf"; printf 'KIOSK_DARK=on\n' > "$T/defaults/kiosk.conf"
+[ "$(dpc get dark-mode)" = on ] && ok "get dark-mode: the user file is missing, the defaults say on" || bad "get dark-mode with no user file: '$(dpc get dark-mode)'"
+printf 'KIOSK_DARK=off\n' > "$T/kiosk.conf"
+[ "$(dpc get dark-mode)" = off ] && ok "get dark-mode: the user file wins over the defaults" || bad "get dark-mode (user over defaults): '$(dpc get dark-mode)'"
 
 echo "== the group of the FIFO: the first group of TSX_PANELCTL_GROUPS that exists =="
 G=$(id -gn)
@@ -729,6 +790,43 @@ env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run5" TSX_REBOOT_BIN="$T/bin/reboot" bus
 grep -qxF reboot "$T/cmds.log" && ok "console reboot with no block restarts" || bad "console reboot with no block"
 oneshot "reboot --force"
 grep -qxF reboot "$T/cmds.log" && bad "the FIFO accepted reboot --force" || ok "the FIFO rejects reboot --force (only the console has it)"
+
+echo "== a STOP hold of tsx-autoupdate (stop-hold set OWNER REASON): the restart waits, with the STOP text =="
+# the restart block that tsx-autoupdate writes during a STOP (no holds folder: the block alone blocks)
+printf 'hold stop step2\nreason the check after step 2 found a change\n' > "$T/run5/restart-block"
+oneshot reboot
+grep -qxF reboot "$T/cmds.log" && bad "hold stop: the FIFO reboot ran" || ok "hold stop: the FIFO reboot does not run"
+grep -q 'reboot refused: a STOP holds the panel (step2: the check after step 2 found a change). Keep the panel powered and ask for help' "$T/oneshot5.log" && ok "hold stop: the log names the STOP, the owner and the reason" || bad "hold stop: log: $(cat "$T/oneshot5.log")"
+grep -q 'board step' "$T/oneshot5.log" && bad "hold stop: the log names the board step" || ok "hold stop: not the text of a board-step hold"
+: > "$T/cmds.log"
+out=$(env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run5" TSX_REBOOT_BIN="$T/bin/reboot" busybox sh "$SCRIPT" reboot 2>&1); rc=$?
+[ $rc = 1 ] && ! grep -qxF reboot "$T/cmds.log" && ok "hold stop: console reboot exit 1, no reboot" || bad "hold stop: console reboot rc $rc"
+case $out in *"not restarting: a STOP holds the panel (step2: the check after step 2 found a change)"*"--force"*) ok "hold stop: the console text";; *) bad "hold stop: console text: $out";; esac
+# the holds folder alone (a boot before tsx-autoupdate wrote the block of this boot)
+rm -f "$T/run5/restart-block"; mkdir -p "$T/au/holds"
+printf 'owner step2\nset 2026-03-01T12:00:00\nreason boot_b changed\n' > "$T/au/holds/step2"
+oneshot reboot
+grep -qxF reboot "$T/cmds.log" && bad "holds folder: the FIFO reboot ran" || ok "holds folder alone: the FIFO reboot does not run"
+grep -q 'reboot refused: a STOP holds the panel (step2: boot_b changed)' "$T/oneshot5.log" && ok "holds folder: the log names the owner and the reason" || bad "holds folder: log: $(cat "$T/oneshot5.log")"
+# the hold file wins over a board-step block; a file with no reason still blocks
+echo "hold 21" > "$T/run5/restart-block"; : > "$T/au/holds/step2"
+oneshot reboot
+grep -qxF reboot "$T/cmds.log" && bad "an empty hold file: the reboot ran" || ok "an empty hold file blocks too"
+grep -q 'a STOP holds the panel (step2: no reason in the file)' "$T/oneshot5.log" && ok "the STOP text wins over the board-step block" || bad "STOP over hold 21: $(cat "$T/oneshot5.log")"
+# --force on the console stays the override of a person
+env PATH="$T/bin:$PATH" TSX_RUN_DIR="$T/run5" TSX_REBOOT_BIN="$T/bin/reboot" busybox sh "$SCRIPT" reboot --force >/dev/null 2>&1
+grep -qxF reboot "$T/cmds.log" && ok "console reboot --force restarts during a STOP" || bad "reboot --force during a STOP"
+# a dot file (the temporary file of a write) is not a hold; without a hold the board-step block counts as before
+rm -f "$T/au/holds/step2"; : > "$T/au/holds/.step2.123"
+oneshot reboot
+grep -q 'reboot refused: the board step after an update failed (exit status 21)' "$T/oneshot5.log" && ok "no hold file: the board-step text as before" || bad "no hold file: $(cat "$T/oneshot5.log")"
+rm -f "$T/run5/restart-block"
+oneshot reboot
+grep -qxF reboot "$T/cmds.log" && ok "a temporary file only: reboot runs" || bad "a dot file blocked the reboot"
+rm -rf "$T/au/holds"; : > "$T/au/holds"
+oneshot reboot
+grep -qxF reboot "$T/cmds.log" && bad "holds is a file: the reboot ran" || ok "holds is not a folder: blocked"
+rm -f "$T/au/holds"
 
 echo "== $N ok, $F failed =="
 [ $F = 0 ] && echo PASS test-panelctl || echo FAIL test-panelctl

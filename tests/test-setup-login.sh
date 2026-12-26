@@ -5,8 +5,9 @@
 # API and its websocket API), tsx-panelctl is a fake that logs. The test
 # covers:
 #  - the HA URL: none (the pairing code only), the origin of KIOSK_URL, and
-#    HA_URL (it wins); the page is on the LAN with no pairing window; a
-#    panel without the plugin of tsx-ha (a kiosk or console profile) takes
+#    HA_URL (it wins); the page is on the LAN with no pairing window; a page
+#    URL alone does not close the pairing code, tsx-config setup-done does;
+#    a panel without the plugin of tsx-ha (a kiosk or console profile) takes
 #    only HA_URL, never the origin of KIOSK_URL
 #  - the login: the redirect to Home Assistant (client_id = the origin of
 #    the page, redirect_uri on the same host), the return, the exchange of
@@ -78,12 +79,18 @@ case "\$2" in status) exit 1;; *) exit 0;; esac
 EOF
 # tsx-panelctl: "state" prints the controls of a kiosk panel with the
 # lights of a panel app, "send" logs the command. The two update lines
-# show only when the file update.lines exists.
+# show only when the file update.lines exists. With "auto on" in als.state,
+# "send brightness-pct N" acts like the daemon: a moment later tsx-als auto
+# off saves AUTO_BRIGHTNESS=off in panel.conf and als.state says auto off.
 cat > "$T/bin/tsx-panelctl" <<EOF
 #!/bin/sh
 case "\$1" in
 state) printf 'owner kiosk\nscreen on\nbacklight-pct 40\nblank-timeout 300\nvolume 55\nmute off\nledbar 100 50 0\nkeypad-led 128 unknown\nlights off 40 1 2 3\n'; [ ! -f "$T/update.lines" ] || cat "$T/update.lines";;
-send) shift; echo "send \$*" >> "$T/panelctl.log";;
+send) shift; echo "send \$*" >> "$T/panelctl.log"
+	if [ "\$1" = brightness-pct ] && grep -qx 'auto on' "$T/run/tsx/als.state" 2>/dev/null; then
+		( sleep 0.6; TSX_CONF="$CONF" "$T/bin/tsx-config" set AUTO_BRIGHTNESS off >/dev/null 2>&1
+		  sed -i 's/^auto on$/auto off/' "$T/run/tsx/als.state" ) </dev/null >/dev/null 2>&1 &
+	fi;;
 *) exit 2;;
 esac
 EOF
@@ -94,12 +101,18 @@ printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT" > "
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT2" > "$T/setup2.conf"
 printf 'TSX_SETUP_PORT=%s\nTSX_SETUP_LAN=on\nTSX_SETUP_WINDOW=900\n' "$PORT3" > "$T/setup3.conf"
 
-start_helper() {  # LOG REQ RESP
+# start_helper LOG REQ RESP [RUN_DIR]: RUN_DIR (default the run folder of
+# tsx-setupd) holds the salt and the time file of "rev". A helper that serves
+# another tsx-setupd gets its own: two helpers that share the time file reuse
+# each other's "hash is fresh" time, and one of them then gives an old
+# revision for up to 15 requests (a panel has one helper).
+start_helper() {  # LOG REQ RESP [RUN_DIR]
 	PATH="$T/bin:$PATH" TSX_CONFIG_BIN="$T/bin/tsx-config" TSX_CONF="$CONF" \
-	TSX_RUN="$T/run" TSX_RUN_DIR="$T/run/tsx" TSX_APPLY_ALLOW_NONROOT=1 \
+	TSX_RUN="$T/run" TSX_RUN_DIR="${4:-$T/run/tsx}" TSX_APPLY_ALLOW_NONROOT=1 \
 	TSX_APPLY_PREFIX="$T/prefix" TSX_STATE_DIR="$T/state" \
 	TSX_SETUP_HELPER_REQ="$2" TSX_SETUP_HELPER_RESP="$3" \
 	TSX_RCSERVICE_BIN="$T/bin/rc-service" TSX_PANELCTL_BIN="$T/bin/tsx-panelctl" \
+	TSX_SETUP_CONF="$T/setup.conf" TSX_KIOSK_CONF="$T/kiosk.conf" \
 		busybox sh "$HELPER" >> "$1" 2>&1 &
 	PIDS="$PIDS $!"
 	for _ in $(seq 1 100); do grep -q "listening on" "$1" 2>/dev/null && return 0; sleep 0.1; done
@@ -119,8 +132,8 @@ start_setupd() {  # LOG CONF REQ RESP [ENV...]
 }
 start_helper "$T/helper.log" "$T/run/tsx/setup-helper" "$T/run/tsx/setup-helper.resp" || { echo "FAIL: helper"; cat "$T/helper.log"; exit 1; }
 start_helper "$T/helper2.log" "$T/h2/req" "$T/h2/resp" || { echo "FAIL: helper 2"; exit 1; }
-start_helper "$T/helper3.log" "$T/h3/req" "$T/h3/resp" || { echo "FAIL: helper 3"; exit 1; }
-start_helper "$T/helper4.log" "$T/h4/req" "$T/h4/resp" || { echo "FAIL: helper 4"; exit 1; }
+start_helper "$T/helper3.log" "$T/h3/req" "$T/h3/resp" "$T/h3/run" || { echo "FAIL: helper 3"; exit 1; }
+start_helper "$T/helper4.log" "$T/h4/req" "$T/h4/resp" "$T/h4/run" || { echo "FAIL: helper 4"; exit 1; }
 python3 "$HERE/tests/fake-ha.py" "$HAPORT" "$T/ha.log" > "$T/fake-ha.out" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 50); do grep -q listening "$T/fake-ha.out" 2>/dev/null && break; sleep 0.1; done
@@ -187,6 +200,10 @@ def tcfg_set(key, val):
     env = dict(os.environ, TSX_CONF=CONF, TSX_RUN=T + "/run", TSX_APPLY_ALLOW_NONROOT="1")
     subprocess.run(["tsx-config", "set", key, val], env=env, check=True, capture_output=True)
 
+def tcfg_setup_done():
+    env = dict(os.environ, TSX_CONF=CONF, TSX_RUN=T + "/run", TSX_APPLY_ALLOW_NONROOT="1")
+    subprocess.run(["tsx-config", "setup-done"], env=env, check=True, capture_output=True)
+
 def ha_events():
     try:
         return [json.loads(l) for l in open(T + "/ha.log")]
@@ -246,8 +263,12 @@ ok(s.get("need_pairing") is True and s.get("login") is False and s.get("pairing"
 print("== the origin of KIOSK_URL is the Home Assistant URL ==")
 tcfg_set("KIOSK_URL", "http://127.0.0.1:%d/lovelace/0" % HAPORT)
 s = wait_state(lambda s: s.get("login") is True)
+ok(s.get("login") is True and s.get("pairing") is True and s.get("ha_host") == "127.0.0.1:%d" % HAPORT,
+   "a page URL does not make the panel configured: login true, pairing still true: %s" % s)
+tcfg_setup_done()
+s = wait_state(lambda s: s.get("pairing") is False)
 ok(s.get("login") is True and s.get("pairing") is False and s.get("ha_host") == "127.0.0.1:%d" % HAPORT,
-   "configured, window closed: login true, pairing false, the host of KIOSK_URL: %s" % s)
+   "configured (tsx-config setup-done), window closed: login true, pairing false, the host of KIOSK_URL: %s" % s)
 ok(listens_lan(PORT), "the page stays on the LAN (0.0.0.0) with no pairing window")
 r = req("GET", "/setup")
 ok(r.status == 200 and "Log in with Home Assistant" in r.body, "GET /setup from the LAN shows the page with the login button")
@@ -434,6 +455,35 @@ j = r.json()
 ok(r.status == 200 and j.get("revision_before") == s.get("revision") and j.get("revision") != j.get("revision_before"),
    "a time goes to panel.conf and gives the new revision: %s" % r.body)
 ok('BLANK_TIMEOUT="120"' in open(CONF).read(), "BLANK_TIMEOUT=120 in panel.conf")
+print("== the brightness slider with Auto brightness on: the next form save is taken ==")
+# The page keeps the revision of the answer when revision_before is its own revision (setPanel).
+def page_rev(page, j):
+    return j.get("revision") if j.get("revision") and j.get("revision_before") == page else page
+ALS = T + "/run/tsx/als.state"
+open(ALS, "w").write("raw 900.00\nreport 900\nauto on\n")
+s = req("GET", "/setup/api/state", cookies=E).json()
+t0 = time.monotonic()
+r = post("/setup/api/panel", {"control": "backlight", "value": 30}, E)
+j = r.json()
+ok(r.status == 200 and j.get("revision_before") == s.get("revision") and j.get("revision") not in (None, s.get("revision")),
+   "auto on: the answer has the revision before and after the change of panel.conf: %s" % r.body)
+ok(j.get("fields") == {"AUTO_BRIGHTNESS": "off"} and 'AUTO_BRIGHTNESS="off"' in open(CONF).read().split("\n"),
+   "and the new AUTO_BRIGHTNESS (off), as in panel.conf: %s" % j.get("fields"))
+ok(time.monotonic() - t0 < 5, "it waited only until the change (%.1f s)" % (time.monotonic() - t0))
+for _ in range(50):    # the user saves later: the change of the daemon is in panel.conf by then
+    if 'AUTO_BRIGHTNESS="off"' in open(CONF).read().split("\n"):
+        break
+    time.sleep(0.1)
+r = post("/setup/api/submit", {"revision": page_rev(s.get("revision"), j), "fields": {"MQTT_HOST": "mq2.example"}}, E)
+ok(r.status == 200 and 'MQTT_HOST="mq2.example"' in open(CONF).read(), "the next form save of the page is taken, no 409: %d %s" % (r.status, r.body))
+s = req("GET", "/setup/api/state", cookies=E).json()
+t0 = time.monotonic()
+r = post("/setup/api/panel", {"control": "backlight", "value": 60}, E)
+j = r.json()
+ok(r.status == 200 and "revision" not in j and "fields" not in j and time.monotonic() - t0 < 2,
+   "auto off already: no wait, no revision (panel.conf does not change): %s" % r.body)
+ok(req("GET", "/setup/api/state", cookies=E).json().get("revision") == s.get("revision"), "the revision did not move")
+os.remove(ALS)
 for control, value, want in (("update_mode", "manual", 'UPDATE_MODE="manual"'), ("update_mode", "auto", 'UPDATE_MODE="auto"'),
                              ("auto_restart", False, 'UPDATE_AUTO_RESTART="off"'), ("auto_restart", True, 'UPDATE_AUTO_RESTART="on"')):
     s = req("GET", "/setup/api/state", cookies=E).json()
