@@ -26,8 +26,10 @@
 #   - A line that is not KEY=value (for example a `button` or `on` line of
 #     buttons.conf) stays, in the same order, unless the defaults have the line.
 #   - A comment that the user added stays when it is directly above a line that
-#     stays. Other added comments go away. Then the tool saves the old file as
-#     NAME.pre-split next to the user file.
+#     stays. Other added comments go away.
+#   - The old full file stays as NAME.pre-split next to the user file, for a
+#     return to the older package. A NAME.pre-split that exists is not replaced.
+#     A copy that is already short is saved only when a comment goes away.
 #   - A file with a value on more than one line stays as it is.
 #   - A leftover NAME.apk-new goes away, and so does the copy in DIR.
 # Nothing left gives a short file that points to the defaults. A second run
@@ -195,9 +197,10 @@ migrate() {
 	HDR=$(mktemp) || return 1
 	header "$_m_user" "$_m_name" > "$HDR"
 	: > "$FLAG"
-	_m_old=/dev/null
+	_m_old=/dev/null _m_full=0
 	# a copy that is already short (our header) has no old defaults to compare with
 	if ! head -n 1 "$_m_src" | grep -q ': your changes to the settings in '; then
+		_m_full=1
 		_m_best=$(closest "$_m_name" "$_m_src")
 		if [ -n "$_m_best" ]; then
 			_m_old=${_m_best#* }
@@ -213,11 +216,13 @@ migrate() {
 		[ "$_m_src" = "$_m_user" ] || write_file "$_m_user" < "$_m_src"
 		rm -f "$_m_user.apk-new" "$_m_bak"
 		return 0;;
-	dropped)
-		if [ ! -e "$_m_user.pre-split" ]; then
-			cp -p "$_m_src" "$_m_user.pre-split" && say "comments left out of $_m_user: the old file is $_m_user.pre-split"
-		fi;;
+	dropped) say "comments left out of $_m_user"; _m_full=1;;
 	esac
+	# the older package reads only the full file, so a return to it needs this copy
+	if [ "$_m_full" = 1 ] && [ ! -e "$_m_user.pre-split" ]; then
+		cp -p "$_m_src" "$_m_user.pre-split" || { say "cannot save $_m_user.pre-split: $_m_user stays as it is"; rm -f "$_m_user.pre-split"; return 1; }
+		say "the old file is $_m_user.pre-split"
+	fi
 	{ header "$_m_user" "$_m_name"; [ -z "$_m_body" ] || { echo; printf '%s' "$_m_body"; }; } | write_file "$_m_user" || return 1
 	rm -f "$_m_user.apk-new" "$_m_bak"
 	return 0
@@ -229,7 +234,7 @@ while [ $# -gt 0 ]; do
 	--backup-dir) [ $# -ge 2 ] || { say "--backup-dir needs a folder"; exit 2; }; BACKUP=$2; shift 2;;
 	--old-dir) [ $# -ge 2 ] || { say "--old-dir needs a folder"; exit 2; }; OLD_DIR=$2; shift 2;;
 	--init) INIT=1; shift;;
-	-h|--help) sed -n '2,44p' "$0"; exit 0;;
+	-h|--help) sed -n '2,42p' "$0"; exit 0;;
 	-*) say "unknown option $1"; exit 2;;
 	*/*|'') say "NAME is a basename, for example kiosk.conf: $1"; exit 2;;
 	*) names="$names $1"; shift;;
