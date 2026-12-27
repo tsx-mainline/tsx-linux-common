@@ -114,6 +114,7 @@ The darken band is wider than the brighten band, so the level does not hunt arou
 | `AUTO_DARKEN_BAND` | `panel-board.conf` | 0.10 | Change in x that counts as darker |
 | `RAMP_SLIDER_MS` | `kiosk.conf` | 400 | Ramp time for a slider change. 0 is a jump |
 | `RAMP_AUTO_MS` | `kiosk.conf` | 1000 | Ramp time for the ambient light, the schedule and a reload. 0 is a jump |
+| `RAMP_AUTO_STEP_MS` | `kiosk.conf` | 0 | Above 0: the `RAMP_AUTO_MS` ramp moves one level each time this number of milliseconds passes. For a backlight with few levels |
 
 | Constant | Value | Meaning |
 |---|---|---|

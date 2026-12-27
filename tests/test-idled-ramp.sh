@@ -6,6 +6,7 @@
 #   - blanking still goes to 0
 #   - the ramp of the slider (400 ms) and of the ambient light (slower), on a
 #     0..4095 and on a 0..47 backlight
+#   - RAMP_AUTO_STEP_MS: the same time for each level on a 0..31 backlight
 #   - no extra timer while the level is steady
 # Usage: tests/test-idled-ramp.sh [path-to-tsx-idled-binary]
 set -uo pipefail
@@ -89,6 +90,26 @@ sample $T/s3 800
 sort -n $T/s3 | diff -q - $T/s3 >/dev/null && ok "steps only go up, no oscillation" || bad "not monotone"
 [ "$(sort -u $T/s3 | wc -l)" -ge 5 ] && ok "every step shows ($(sort -u $T/s3 | wc -l) levels)" || bad "steps skipped"
 echo 0 > $T/run/brightness-offset; waitb 23 2 && ok "offset 0: back to 23" || bad "back: $(b)"
+
+echo "== RAMP_AUTO_STEP_MS: the same time for each level"
+start 31 'BRIGHTNESS_DAY=17\nBRIGHTNESS_NIGHT=17\nBACKLIGHT_MAX=23\nBACKLIGHT_MIN=1\nRAMP_SLIDER_MS=400\nRAMP_AUTO_MS=1000\nRAMP_AUTO_STEP_MS=100\n'
+# steps TO: set als-level to TO and print the time in ms until the level is TO
+steps() {
+	local t0; t0=$(MS); echo "$1" > $T/run/als-level
+	while [ "$(b)" != "$1" ] && [ $(( $(MS) - t0 )) -lt 5000 ]; do sleep 0.005; done
+	echo $(( $(MS) - t0 ))
+}
+t=$(steps 14); [ "$t" -ge 180 ] && [ "$t" -le 350 ] && ok "17 to 14 takes $t ms (2 periods of 100 ms)" || bad "17 to 14: $t ms"
+t=$(steps 3); [ "$t" -ge 980 ] && [ "$t" -le 1300 ] && ok "14 to 3 takes $t ms (10 periods)" || bad "14 to 3: $t ms"
+echo 9 > $T/run/als-level; sample $T/s6 900
+[ "$(uniq $T/s6 | sed '/^3$/d' | tr '\n' ' ')" = "4 5 6 7 8 9 " ] && ok "each level shows one time, 4 to 9" || bad "levels: $(uniq $T/s6 | tr '\n' ' ')"
+t0=$(MS); echo 4 > $T/run/brightness-offset; waitb 13 2; t=$(( $(MS) - t0 ))
+[ "$t" -ge 250 ] && [ "$t" -le 600 ] && ok "the slider keeps RAMP_SLIDER_MS ($t ms)" || bad "slider: $t ms"
+rm -f $T/run/brightness-offset; waitb 9 2
+echo 20 > $T/run/als-level; sleep 0.25; echo 5 > $T/run/als-level
+waitb 5 3 && ok "a new level in the middle of the ramp ends at 5" || bad "cut step ramp: $(b)"
+start 31 'BRIGHTNESS_DAY=17\nBRIGHTNESS_NIGHT=17\nBACKLIGHT_MAX=23\nRAMP_AUTO_MS=0\nRAMP_AUTO_STEP_MS=100\n'
+t=$(steps 5); [ "$t" -le 90 ] && ok "RAMP_AUTO_MS=0 still jumps ($t ms)" || bad "RAMP_AUTO_MS=0: $t ms"
 
 echo "== a ramp that a new change cuts"
 start 4095 'BRIGHTNESS_DAY=2400\nBRIGHTNESS_NIGHT=2400\nBACKLIGHT_MAX=4095\nBACKLIGHT_MIN=123\nRAMP_SLIDER_MS=400\nRAMP_AUTO_MS=2000\n'

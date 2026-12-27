@@ -29,9 +29,12 @@
  *  - A change of the level ramps. The slider (brightness and
  *    brightness-offset files) takes RAMP_SLIDER_MS (default 400). A change
  *    of the ambient light level, the schedule or a reload takes RAMP_AUTO_MS
- *    (default 2000). 0 = jump. The ramp is linear in the slider scale of
- *    tsx-level.h, so it looks even. The daemon has no timer while no ramp
- *    runs. The start sets the level at once. The wake from blank fades the
+ *    (default 1000). 0 = jump. The ramp is linear in the slider scale of
+ *    tsx-level.h, so it looks even. RAMP_AUTO_STEP_MS (default 0 = off) is
+ *    for a backlight with few levels: the RAMP_AUTO_MS ramp then moves one
+ *    level each RAMP_AUTO_STEP_MS, so a small change is not a slow stair.
+ *    The daemon has no timer while no ramp runs. The start sets the level at
+ *    once. The wake from blank fades the
  *    backlight in from the floor level over RAMP_WAKE_MS (default 300, 0 =
  *    jump), so the screen does not light up in one step.
  *  - KEY_POWER (the power key of the panel) toggles blank and wake
@@ -125,7 +128,7 @@ struct cfg {
 	int day, night;         /* backlight steps */
 	int bl_max;             /* cap, <= max_brightness */
 	int bl_min;             /* floor of a lit level, -1 = share of max_brightness */
-	int ramp_slider_ms, ramp_auto_ms, ramp_wake_ms;
+	int ramp_slider_ms, ramp_auto_ms, ramp_auto_step_ms, ramp_wake_ms;
 	int power_key;          /* 1 = KEY_POWER toggles blank */
 	int night_start, night_end; /* hour 0-23; equal = no night */
 	int swallow;            /* grab while blank */
@@ -224,7 +227,7 @@ static void cfg_parse(struct cfg *c, const char *cfgfile)
 		I("NIGHT_END", night_end); I("SWALLOW_WAKE_TOUCH", swallow);
 		I("WAKE_SWALLOW_MS", swallow_ms); I("BACKLIGHT_MAX", bl_max);
 		I("BACKLIGHT_MIN", bl_min); I("RAMP_SLIDER_MS", ramp_slider_ms); I("RAMP_AUTO_MS", ramp_auto_ms);
-		I("RAMP_WAKE_MS", ramp_wake_ms);
+		I("RAMP_WAKE_MS", ramp_wake_ms); I("RAMP_AUTO_STEP_MS", ramp_auto_step_ms);
 		if (!strcmp(p, "POWER_KEY")) c->power_key = !strcmp(v, "blank");
 		if (!strcmp(p, "BACKLIGHT") && *v) snprintf(c->backlight, sizeof c->backlight, "%s", v);
 		if (!strcmp(p, "OSK_GESTURE")) c->osk_gesture = !strcmp(v, "threefinger") ? 3 : !strcmp(v, "twofinger") ? 2 : 0;
@@ -423,9 +426,10 @@ static int cur_level = -1;
 static long long hold_until;   /* boot hold (see the header), 0 = none */
 
 /* The ramp: from ramp_from to ramp_to over ramp_ms, in the position scale of
- * tsx-level.h. ramp_next is the time of the next step. */
+ * tsx-level.h. ramp_next is the time of the next step. With ramp_each > 0, the
+ * ramp moves one level each ramp_each ms, and ramp_ms has no effect. */
 enum { RAMP_NONE, RAMP_FAST, RAMP_SLOW, RAMP_WAKE };
-static int ramp_on, ramp_from, ramp_to, ramp_ms;
+static int ramp_on, ramp_from, ramp_to, ramp_ms, ramp_each;
 static long long ramp_t0, ramp_next;
 
 static void write_level(int lvl)
@@ -442,6 +446,16 @@ static void ramp_step(long long t)
 	double p0, p1, f;
 	int lvl, steps;
 	if (!ramp_on) return;
+	if (ramp_each > 0) {
+		/* the first level at once, then one for each period that passed */
+		long long n = (t - ramp_t0) / ramp_each + 1;
+		steps = abs(ramp_to - ramp_from);
+		if (n >= steps) { lvl = ramp_to; ramp_on = 0; }
+		else lvl = ramp_from + (ramp_to > ramp_from ? (int)n : -(int)n);
+		if (lvl != cur_level) write_level(lvl);
+		ramp_next = ramp_t0 + n * ramp_each;
+		return;
+	}
 	f = ramp_ms > 0 ? (double)(t - ramp_t0) / ramp_ms : 1;
 	if (f >= 1) {
 		lvl = ramp_to; ramp_on = 0;
@@ -499,6 +513,7 @@ static void backlight_on(int mode)
 		} else {
 			ramp_on = 1; ramp_from = actual < st_min ? st_min : actual > max ? max : actual;
 			ramp_to = lvl; ramp_ms = ms; ramp_t0 = now_ms();
+			ramp_each = mode == RAMP_SLOW ? C.ramp_auto_step_ms : 0;
 			cur_level = actual;
 			ramp_step(ramp_t0);
 		}
