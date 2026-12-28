@@ -204,7 +204,7 @@ The *Update mode* select and the *Automatic restart* box set how the panel insta
 - Update mode `manual`: the panel checks for updates and shows them in Home Assistant, but it never installs them by itself.
 - Automatic restart: when it is off, the panel does not restart by itself. Home Assistant shows "Restart required" until you restart the panel.
 
-The *Install* button of the update entity in Home Assistant works in both modes. The page saves the settings as `UPDATE_MODE` (`auto` or `manual`) and `UPDATE_AUTO_RESTART` (`on` or `off`) in `panel.conf`. `tsx-config apply` writes them as `MODE` and `AUTO_RESTART` to `/run/tsx/autoupdate.conf`. `tsx-autoupdate` reads that file after `/etc/tsx/autoupdate.conf`, so the page value wins. See [autoupdate.md](autoupdate.md).
+In the mode `auto`, Home Assistant shows an update only when a person must act. In the mode `manual`, it shows each update, and its *Install* button installs. The page saves the settings as `UPDATE_MODE` (`auto` or `manual`) and `UPDATE_AUTO_RESTART` (`on` or `off`) in `panel.conf`. `tsx-config apply` writes them as `MODE` and `AUTO_RESTART` to `/run/tsx/autoupdate.conf`. `tsx-autoupdate` reads that file after `/etc/tsx/autoupdate.conf`, so the page value wins. See [autoupdate.md](autoupdate.md).
 
 ### How the page reads and sends
 

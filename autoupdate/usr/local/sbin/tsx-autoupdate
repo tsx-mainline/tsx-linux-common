@@ -1,14 +1,20 @@
 #!/bin/sh
 # tsx-autoupdate: automatic Alpine package updates for the panel.
 #
-# Both modes check on the schedule: `apk update`, then the pending upgrades.
-#   MODE=auto    installs inside the night window (WINDOW) while the screen is
-#                idle. The screen state comes from /run/tsx-idled.state:
+# A check is `apk update`, then the pending upgrades.
+#   MODE=auto    checks and installs inside the night window (WINDOW), and
+#                installs only while the screen is idle. Home Assistant shows
+#                no update, unless a person must act (see "The quiet view").
+#                A panel whose last check is older than CHECK_MAX (26 hours)
+#                also checks outside the window, for example a panel with no
+#                power at night. It does not install then.
+#                The screen state comes from /run/tsx-idled.state:
 #                tsx-idled writes it on a kiosk panel, the panel app writes
 #                it on a panel with no kiosk ("blank" = the screen is off).
 #                With no state file, the screen is idle when every backlight
 #                is at 0.
-#   MODE=manual  never installs by itself. Home Assistant shows the update.
+#   MODE=manual  checks on each tick and never installs by itself. Home
+#                Assistant shows the update.
 # An install from Home Assistant (`tsx-autoupdate now`) installs at once, in
 # both modes, outside the window and with the screen on.
 #
@@ -33,6 +39,22 @@
 # pending, the latest version is "<release> + N packages". The summary is
 # Markdown (a list, one package on each line): HA shows it as release notes.
 #
+# The quiet view: in the mode auto, the files for Home Assistant and the panel
+# app say "no update" while the panel can finish the work by itself
+# (update.json always has the real state). The full
+# view shows in these cases only:
+#   - a STOP hold, or a board step that waits for a person ("hold N");
+#   - a board step that did not end ("owed", "retry 1"). The panel tries again
+#     in the window, but nobody may cut the power before that;
+#   - the install is done, the panel needs a restart and AUTO_RESTART=off;
+#   - the last install failed and the window is over;
+#   - work is open for WAIT_MAX seconds (two days): pending packages, a
+#     restart, or a repository that apk cannot reach. A screen
+#     that is never off in the window has this effect;
+#   - the check after an update restart failed. Each later tick checks again;
+#   - a person started the install (tsx-autoupdate now), while it runs.
+# tsx-autoupdate status always shows the full view.
+#
 # Repositories: apk refuses to upgrade anything while a listed repository is
 # unavailable. Sometimes only the own repositories of this project cannot be
 # fetched (the tsx-aports lines, <APK_URL>/<branch>/common and
@@ -44,7 +66,9 @@
 #
 # Usage:
 #   tsx-autoupdate            the scheduled tick (cron): check, and install if
-#                              the mode, the window and the idle gate allow it
+#                              the mode, the window and the idle gate allow it.
+#                              In the mode auto outside the window: a check
+#                              only when the last one is older than 26 hours
 #   tsx-autoupdate now         check + install right away (any mode, any time).
 #                              With nothing to install and a restart required,
 #                              it restarts the panel
@@ -259,7 +283,11 @@ LEDBAR_PENDING=${TSX_LEDBAR_FW_PENDING:-/data/tsx/ledbar-fw.pending}
 # The network timeout of apk update in seconds (apk's own default is 60).
 APK_NET_TIMEOUT=${TSX_APK_NET_TIMEOUT:-20}
 
-STATUS_FIELDS="installed_hash pending_count pending_list reboot_pending in_progress last_check last_install last_result health repo_warning repo_blocked running_version installed_release pending_release boot_id restart_required post_update"
+STATUS_FIELDS="installed_hash pending_count pending_list reboot_pending in_progress last_check last_install last_result health repo_warning repo_blocked running_version installed_release pending_release boot_id restart_required post_update wait_since health_ha checked_at result_old"
+# How long work can stay open in the mode auto before Home Assistant shows it.
+WAIT_MAX=172800
+# The mode auto also checks outside the window when the last check is older (seconds).
+CHECK_MAX=93600
 
 # mkdir_once DIR: mkdir -p DIR once for each run.
 MKDIR_DONE=
@@ -557,6 +585,8 @@ one_line_to() {
 # the same. The title and the latest version say "restart required", and the
 # notes tell the reason when the dialog opens again.
 HOST=
+SHOW=0       # 1 = always the full view (an install by a person, the status command)
+VIEW_WHY=    # why the mode auto shows the full view, empty = the quiet view
 compute_view() {
 	f=$STATE/fields
 	fget run "$f" running_version
@@ -651,8 +681,110 @@ compute_view() {
 	fi
 	fget rw "$f" repo_warning
 	[ -n "$rw" ] && paras="${paras:+$paras$nl$nl}WARNING: $rw"
+	# update.json keeps the real state, also in the quiet view.
+	V_LATEST_REAL=$V_LATEST V_RESTART_REAL=$V_RESTART
+	if [ "$MODE" = auto ]; then
+		view_why
+		if [ -n "$VIEW_WHY" ]; then
+			paras="$VIEW_WHY${paras:+$nl$nl$paras}"
+			# No package and no restart to show: the entry still needs another version.
+			if [ "$V_LATEST" = "$V_INSTALLED" ]; then
+				V_LATEST="$run (check the panel)"; V_TITLE="TSX $host: automatic update needs help"
+			fi
+		elif [ "$SHOW" != 1 ] && [ "$SH_N" = 0 ] && [ -n "$paras" ]; then
+			case $pu in
+			hold*) ;;
+			*)
+				V_LATEST=$V_INSTALLED V_RESTART=0 V_TITLE="TSX $host packages"
+				paras="Automatic update is on. The panel installs updates by itself in the window $WINDOW, while the screen is off."
+				[ -z "$rw" ] || paras="$paras$nl${nl}WARNING: $rw";;
+			esac
+		fi
+	fi
 	[ -n "$paras" ] || paras="up to date"
 	V_SUMMARY=$paras
+	return 0
+}
+
+# view_why: VIEW_WHY gets the reason why a person must look at the panel in the
+# mode auto, or nothing (see "The quiet view"). compute_view calls it: it reads
+# rr, pu, rw, pcount and ipg from there. A STOP hold and "hold N" have their own text.
+view_why() {
+	VIEW_WHY=
+	[ "$SH_N" = 0 ] || return 0
+	case $pu in hold*) return 0;; esac
+	fget vw_h "$f" health
+	case $vw_h in
+	FAILED*) VIEW_WHY="The check after the last update failed (${vw_h#FAILED: }). The panel checks again every 15 minutes."; return 0;;
+	esac
+	if [ "$rr" = 1 ] && [ -z "$pu" ] && [ "$AUTO_RESTART" = off ]; then
+		VIEW_WHY="Automatic restart is off, so a person must restart the panel."; return 0
+	fi
+	[ "$ipg" != 1 ] || return 0
+	[ "$pcount" -gt 0 ] 2>/dev/null || [ "$rr" = 1 ] || [ -n "$pu$rw" ] || return 0
+	if [ -n "$pu" ]; then
+		VIEW_WHY="The last update did not finish. Keep the power on and do not restart the panel. The panel tries again in the next window ($WINDOW)."; return 0
+	fi
+	fget vw_lr "$f" last_result
+	# result_old=1: the failure belongs to packages that are not pending now (see do_check).
+	fget vw_ro "$f" result_old
+	vw_bad=; case $vw_lr in ''|ok) ;; *) [ "$pcount" = 0 ] || [ "$vw_ro" = 1 ] || vw_bad=$vw_lr;; esac
+	if [ -n "$vw_bad" ] && ! in_window "$(nowhhmm)" "$WINDOW"; then
+		VIEW_WHY="The automatic install failed ($vw_bad). The panel tries again in the next window ($WINDOW)."; return 0
+	fi
+	fget vw_ws "$f" wait_since
+	epoch_ok "$vw_ws" || return 0
+	[ $(($(date +%s) - vw_ws)) -ge "$WAIT_MAX" ] || return 0
+	if [ -n "$vw_bad" ]; then VIEW_WHY="The automatic install fails for two days or more ($vw_bad)."
+	elif [ -n "$rw" ]; then VIEW_WHY="The panel cannot reach a package repository for two days or more."
+	else VIEW_WHY="The panel could not finish the update by itself for two days or more. It needs a time with the screen off in the window $WINDOW."; fi
+	return 0
+}
+
+# epoch_ok TEXT: TEXT is a time in epoch seconds, not before 2024. Another text
+# comes from a damaged file or from a clock that was wrong.
+epoch_ok() {
+	case $1 in ''|0*|*[!0-9]*) return 1;; esac
+	[ "$1" -ge 1704067200 ]
+}
+
+# check_due: the last check is older than CHECK_MAX, or there was none.
+check_due() {
+	fget cd_at "$STATE/fields" checked_at
+	epoch_ok "$cd_at" || return 0
+	cd_age=$(($(date +%s) - cd_at))
+	[ "$cd_age" -lt 0 ] || [ "$cd_age" -ge "$CHECK_MAX" ]
+}
+
+# wait_update_free: wait_update keep, but only while no other run holds the run
+# lock. The other run writes the same file, and it sets the field itself.
+wait_update_free() {
+	command -v flock >/dev/null 2>&1 || { wait_update keep; return 0; }
+	( flock -n 8 || exit 0; wait_update keep ) 8>>"$RUN/autoupdate.lock"
+	return 0
+}
+
+# wait_update [keep]: the field wait_since is the time (epoch seconds) since when work
+# is open in the mode auto. It is empty when nothing is open and in the mode
+# manual. A time in the future or before 2024 (a clock that was wrong) starts
+# again. With "keep" such a time stays: refresh runs at the boot, and the clock
+# can be behind then.
+wait_update() {
+	f=$STATE/fields
+	fget wu_old "$f" wait_since
+	wu_new=
+	if [ "$MODE" = auto ]; then
+		fget wu_n "$f" pending_count; fget wu_r "$f" restart_required
+		fget wu_p "$f" post_update; fget wu_w "$f" repo_warning
+		if [ "${wu_n:-0}" != 0 ] || [ "$wu_r" = 1 ] || [ -n "$wu_p$wu_w" ]; then
+			wu_now=$(date +%s); wu_new=$wu_old
+			if [ -z "$wu_old" ]; then wu_new=$wu_now
+			elif [ "${1:-}" != keep ]; then
+				epoch_ok "$wu_old" && [ "$wu_old" -le "$wu_now" ] || wu_new=$wu_now
+			fi
+		fi
+	fi
+	[ "$wu_new" = "$wu_old" ] || set_fields "$f" wait_since="$wu_new"
 	return 0
 }
 
@@ -725,7 +857,7 @@ write_update_json_body() {
 	fget plist "$f" pending_list
 	fget rb "$f" reboot_pending; tf rbj "$rb"
 	fget ip "$f" in_progress; tf ipj "$ip"
-	tf rrj "$V_RESTART"
+	tf rrj "$V_RESTART_REAL"
 	ar=0; [ "$AUTO_RESTART" = on ] && ar=1; tf arj "$ar"
 	items=
 	oldifs=$IFS; IFS=';'
@@ -739,7 +871,7 @@ write_update_json_body() {
 	IFS=$oldifs
 	mkdir_once "$RUN"; mkdir_once "$STATE"
 	out="$RUN/update.json"
-	jesc_to j_inst "$V_INSTALLED"; jesc_to j_latest "$V_LATEST"; jesc_to j_hash "$installed"
+	jesc_to j_inst "$V_INSTALLED"; jesc_to j_latest "$V_LATEST_REAL"; jesc_to j_hash "$installed"
 	fget v "$f" last_check; jesc_to j_lc "$v"
 	fget v "$f" last_install; jesc_to j_li "$v"
 	fget v "$f" last_result; jesc_to j_lr "$v"
@@ -878,14 +1010,12 @@ ensure_boot() {
 		return 0
 	fi
 	installed_release_to rel
-	set_fields "$f" boot_id="$cur" running_version="$rel" installed_release="$rel" restart_required=0
-	log "boot: running release $rel"
 	# A run that the boot cut short (a power loss) left in_progress on. No
-	# run survives a boot. Only a board with the post-update hook gets this,
-	# so the other boards stay as they were.
+	# run survives a boot.
+	set_fields "$f" boot_id="$cur" running_version="$rel" installed_release="$rel" restart_required=0 in_progress=0
+	log "boot: running release $rel"
 	if have_post_hook; then
 		rm -rf "$STATE/fetch"
-		set_fields "$f" in_progress=0
 		fget eb_pu "$f" post_update
 		[ -z "$eb_pu" ] || log "boot: the board step after the last install is not done ($eb_pu)"
 	fi
@@ -954,6 +1084,7 @@ fetch_indexes() {
 do_check() {
 	mkdir_once "$RUN"; mkdir_once "$STATE"
 	ensure_boot
+	run_ended
 	[ "$FETCHED" = 1 ] || fetch_indexes
 	log "apk update"
 	[ "$UPD_RC" = 0 ] || log "WARNING: apk update reported errors"
@@ -980,7 +1111,14 @@ do_check() {
 		plist=$(printf '%s\n' "$pkglist" | sed -n 's/^\([^ ]*\) \([^ ]*\) \([^ ]*\)$/\1 (\2 -> \3)/p' | tr '\n' ';' | sed 's/;$//; s/;/; /g')
 	fi
 	installed_hash_to ihash "$iv"
+	# The result of the last install says nothing about other packages. With an
+	# open board step, it still counts.
+	fget dc_pl "$STATE/fields" pending_list; fget dc_pu "$STATE/fields" post_update; fget dc_ro "$STATE/fields" result_old
+	if [ -z "$dc_pu" ]; then
+		if [ "$pcount" = 0 ] || [ "$plist" != "$dc_pl" ]; then dc_ro=1; fi
+	fi
 	set_fields "$STATE/fields" \
+		result_old="$dc_ro" checked_at="$(date +%s)" \
 		installed_hash="$ihash" \
 		installed_release="$irel" \
 		pending_release="$prel" \
@@ -990,6 +1128,7 @@ do_check() {
 		repo_warning="$REPO_WARNING" \
 		repo_blocked="$REPO_BLOCKED" \
 		last_check="$(date '+%Y-%m-%dT%H:%M:%S')"
+	wait_update
 	write_status
 	log "check: $pcount pending, restart_needed=$rb, mode=$MODE${REPO_WARNING:+, repositories: $REPO_WARNING}"
 }
@@ -1141,6 +1280,8 @@ do_install() {
 		log "install: not installing: $di_rw"
 		return 0
 	fi
+	# From here on, last_result is about the packages that are pending now.
+	set_fields "$f" result_old=
 	# The restart decision for the board hooks (see "Board hooks"): a restart
 	# follows when a pending package needs one, or when the board step of an
 	# earlier install is not done (a good step then sets "restart required").
@@ -1269,8 +1410,36 @@ do_install() {
 	restart_after "$how"
 }
 
+# run_ended: this run holds the run lock, so no other run is active. A run that
+# was killed left in_progress on: end it. Without flock nothing is certain.
+# A program of the killed run can go on without the lock. An install sets
+# post_update before its first write, so restart-block stays "hold owed". A board
+# step by hand can have an empty post_update: in_progress ("busy") stays then,
+# until the next install or boot.
+run_ended() {
+	fget re_ip "$STATE/fields" in_progress
+	[ "$re_ip" = 1 ] && command -v flock >/dev/null 2>&1 || return 0
+	fget re_pu "$STATE/fields" post_update
+	[ -n "$re_pu" ] || ! have_post_hook || return 0
+	log "an earlier run did not end (in_progress was on)"
+	set_fields "$STATE/fields" in_progress=0
+}
+
+# quiet_tick: a tick in the mode auto outside the window. No check and no
+# install. It updates the view, because work that stays open shows after two
+# days and a failed install shows after the window.
+quiet_tick() {
+	mkdir_once "$RUN"; mkdir_once "$STATE"
+	ensure_boot
+	run_ended
+	health_again
+	wait_update
+	write_status
+}
+
 do_tick() {
 	load_conf
+	health_again
 	do_check
 	if stop_hold_read; then
 		log "STOP hold of $SH_OWNER ($SH_REASON): not installing, not restarting"
@@ -1304,7 +1473,7 @@ do_tick() {
 	fi
 }
 
-cmd_now() { do_check; do_install now; }
+cmd_now() { SHOW=1; do_check; do_install now; }
 cmd_post_update_run() { mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; cmd_post_update; }
 
 # cmd_post_update: a person runs the board step after an install again (after
@@ -1359,8 +1528,14 @@ cmd_status() {
 		[ "$SH_N" -gt 1 ] && echo "                STOP holds: $SH_ALL (tsx-autoupdate stop-hold list)"
 	fi
 	if [ ! -r "$f" ]; then echo "tsx-autoupdate: no status yet (has it run since boot?)"; return 1; fi
-	compute_view
+	SHOW=1; compute_view
 	echo "mode:           $MODE (automatic restart $AUTO_RESTART)"
+	if [ "$MODE" = auto ]; then
+		pu=$(get_field "$f" post_update); hv=
+		[ "$SH_N" = 0 ] || hv="STOP hold"
+		case $pu in hold*) hv=${hv:-the board step waits for a person};; esac
+		echo "Home Assistant: ${VIEW_WHY:-${hv:-no update shown, the panel does the work by itself in the window $WINDOW}}"
+	fi
 	echo "installed:      $V_INSTALLED (the release that runs)"
 	echo "latest:         $V_LATEST"
 	echo "package hash:   $(get_field "$f" installed_hash)"
@@ -1520,9 +1695,35 @@ cmd_healthcheck() {
 	[ -e "$STATE/reboot-marker" ] || return 0
 	need_ha=0; [ "$(get_field "$STATE/reboot-marker" panel_app_ha)" = on ] && need_ha=1
 	rm -f "$STATE/reboot-marker"
-	ok=1 msg=
-	set_fields "$STATE/fields" health=checking
+	set_fields "$STATE/fields" health=checking health_ha="$need_ha"
 	write_status
+	health_run
+	set_fields "$STATE/fields" health="$health"
+	write_status
+	log "post-update health check: $health"
+}
+
+# health_again: after a failed health check, check again on each tick, without
+# the wait for the panel app. A page that was down for a short time then does
+# not leave the state FAILED.
+health_again() {
+	fget ha_old "$STATE/fields" health
+	case $ha_old in FAILED*) ;; *) return 0;; esac
+	fget need_ha "$STATE/fields" health_ha
+	# A state from a version without health_ha: the old text says it.
+	if [ -z "$need_ha" ]; then case $ha_old in *"connected to Home Assistant"*) need_ha=1;; esac; fi
+	HEALTH_TIMEOUT=0
+	# Its programs do not get the run lock: a killed tick leaves none that holds it.
+	health_run 8>&-
+	[ "$health" = "$ha_old" ] && return 0
+	set_fields "$STATE/fields" health="$health"
+	log "post-update health check again: $health"
+}
+
+# health_run: check the panel. health gets "OK" or "FAILED: REASON". need_ha=1
+# = the panel app must have Home Assistant.
+health_run() {
+	ok=1 msg=
 	# The kiosk is not in every image profile (see the "Profiles" docs of the
 	# board repository). The
 	# console profile has no kiosk service and no page to reach.
@@ -1537,7 +1738,8 @@ cmd_healthcheck() {
 	[ "$has_kiosk" = 1 ] || url=
 	if [ -n "$url" ] && command -v curl >/dev/null 2>&1; then
 		code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "$url" 2>/dev/null)
-		case $code in 2??|3??) ;; *) ok=0; msg="${msg:+$msg; }page not reachable (http ${code:-?})";; esac
+		# An answer such as 401 or 404 also shows that the server is there.
+		case $code in [234]??) ;; *) ok=0; msg="${msg:+$msg; }page not reachable (http ${code:-?})";; esac
 	fi
 	# A panel with the panel app (a family with no kiosk). A panel that has
 	# the package but does not start the service is not checked.
@@ -1549,9 +1751,6 @@ cmd_healthcheck() {
 		fi
 	fi
 	health=OK; [ "$ok" = 1 ] || health="FAILED: $msg"
-	set_fields "$STATE/fields" health="$health"
-	write_status
-	log "post-update health check: $health"
 }
 
 # skip_busy NAME LOCK: log that NAME does not run because another run holds
@@ -1623,7 +1822,7 @@ main() {
 	__write_status) load_conf; write_status;;
 	now) load_conf; if fetch_first now; then run_locked now cmd_now; fi;;
 	check) load_conf; if fetch_first check; then run_locked check do_check; fi;;
-	refresh) load_conf; mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; write_status;;
+	refresh) load_conf; mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; wait_update_free; write_status;;
 	boot) load_conf; mkdir_once "$RUN"; mkdir_once "$STATE"; ensure_boot; write_status;;
 	get) load_conf
 		case "${2:-}" in
@@ -1635,7 +1834,9 @@ main() {
 	healthcheck) load_conf; cmd_healthcheck;;
 	post-update) load_conf; run_locked post-update cmd_post_update_run;;
 	stop-hold) shift; load_conf; cmd_stop_hold "$@";;
-	''|cron) if fetch_first tick; then run_locked tick do_tick; fi;;
+	''|cron) load_conf
+		if [ "$MODE" = auto ] && ! in_window "$(nowhhmm)" "$WINDOW" && ! check_due; then run_locked tick quiet_tick
+		elif fetch_first tick; then run_locked tick do_tick; fi;;
 	*) echo "usage: tsx-autoupdate [now|check|refresh|boot|get NAME|status|healthcheck|post-update|stop-hold set OWNER REASON...|stop-hold clear OWNER|stop-hold list]" >&2; return 2;;
 	esac
 }

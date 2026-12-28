@@ -979,7 +979,7 @@ for _ in $(seq 1 50); do grep -q "listening on" "$T/setupd3.log" 2>/dev/null && 
 echo "== the page with the plugin of tsx-ha has the Home Assistant fields too =="
 out=$(call GET /setup); page=$(body_of "$out")
 for want in 'name="HA_LOGIN_METHOD"' 'name="HA_TOKEN"' 'name="VOICE"' 'name="WAKE_WORD"' 'name="MQTT_HOST"' 'name="MQTT_PASSWORD"' 'id="discover-btn"' 'Save and open Home Assistant' 'name="PANEL_NAME"' 'name="KERNEL_FLAVOR"' \
-	'Manual only shows the update in Home Assistant. Install in Home Assistant works in both modes.' 'like the overlay of the panel and the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
+	'Home Assistant then shows an update only when a person must act. Manual only shows the update in Home Assistant, and you install it there.' 'like the overlay of the panel and the Home Assistant entities' 'Home Assistant then shows its dark theme'; do
 	case "$page" in *"$want"*) ok "ha page has $want";; *) bad "ha page lacks $want";; esac
 done
 case "$page" in *'@@'*|*'SLOT'*) bad "ha page has a slot left";; *) ok "ha page: every slot is filled";; esac

@@ -100,6 +100,7 @@ cat > "$T/bin/date" <<EOF
 #!/bin/sh
 if [ "\$1" = -d ]; then shift; exec "$REALDATE" -d "\$@"; fi
 case "\$1" in
+'+%s') if [ -n "\${NOWEPOCH:-}" ]; then echo "\$NOWEPOCH"; else exec "$REALDATE" +%s; fi;;
 '+%F') echo "\${NOWDATE:-2026-01-01}";;
 '+%H:%M') echo "\${NOWHHMM:-04:00}";;
 '+%Y-%m-%dT%H:%M:%S') echo "\${NOWDATE:-2026-01-01}T\${NOWHHMM:-04:00}:00";;
@@ -157,6 +158,7 @@ chk "$(grep -c chromium "$T/state/fields")" 0 "1: the status file has no chromiu
 # ---- 2: a restart-needing package pending, in window + idle: installs and restarts
 printf '(1/2) Upgrading musl (1.2.5-r0 -> 1.2.5-r1)\n(2/2) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"
 reset_calls
+conf manual on   # the full view (the mode auto hides an update that it installs by itself, see 22)
 NOWDATE=2026-01-01 NOWHHMM=12:00 run check >/dev/null
 chk "$(jf "$T/run/update.json" .pending_count)" 2 "2: two pending packages"
 chk "$(jf "$T/run/update.json" .reboot_pending)" true "2: musl -> restart needed after the install"
@@ -173,6 +175,7 @@ chk "$(wc -l < "$T/run/update.state")" 8 "2: update.state has 8 lines (no raw ne
 grep -c 'Packages to install' "$T/run/update-ha-state.json" | grep -qx 1 && [ "$(wc -l < "$T/run/update-ha-state.json")" = 1 ] || { echo "FAIL: 2: update-ha-state.json is not one line"; fail=1; }
 chk "$(jf "$T/run/update-ha-state.json" .title)" "TSX tsx packages" "2: title, nothing installed yet"
 chk "$(jf "$T/run/update-ha-state.json" .restart_required)" false "2: nothing installed yet"
+conf auto on
 NOWDATE=2026-01-01 NOWHHMM=04:00 run >/dev/null
 grep -q '^APK upgrade$' "$T/apk.calls" || { echo "FAIL: 2: apk upgrade not run"; fail=1; }
 grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 2: reboot not called inside the window"; fail=1; }
@@ -220,13 +223,14 @@ rm -f "$T/state/reboot-marker"
 reset_calls
 NOWDATE=2026-01-01 NOWHHMM=12:00 run >/dev/null
 grep -q '^APK upgrade$' "$T/apk.calls" && { echo "FAIL: 3: installed outside the window"; fail=1; }
-grep -q 'not installing now' "$T/tsx-autoupdate.log" || { echo "FAIL: 3: no 'not installing' log line"; fail=1; }
+grep -q '^APK update' "$T/apk.calls" && { echo "FAIL: 3: the mode auto checked outside the window"; fail=1; }
 
 # ---- 4: in window but the screen is not idle: must not install ------------
 echo "on 17" > "$T/idled"
 reset_calls
 NOWDATE=2026-01-01 NOWHHMM=04:00 run >/dev/null
 grep -q '^APK upgrade$' "$T/apk.calls" && { echo "FAIL: 4: installed while not idle"; fail=1; }
+grep -q 'not installing now' "$T/tsx-autoupdate.log" || { echo "FAIL: 4: no 'not installing' log line"; fail=1; }
 echo blank > "$T/idled"
 
 # ---- 8: status --------------------------------------------------------------
@@ -467,7 +471,7 @@ SIM_BOARD='(1/2) Upgrading tsx-fake-board (0.3.5-r2 -> 0.3.6-r0)\n(2/2) Upgradin
 ha() { jf "$T/run/update-ha-state.json" "$1"; }
 
 # 20a: the release of the board package, the latest release, the summary
-reset_state 20
+reset_state 20; conf manual on
 printf "$SIM_BOARD" > "$T/sim.txt"
 NOWDATE=2026-02-01 NOWHHMM=12:00 run check >/dev/null
 chk "$(ha .installed_version)/$(ha .latest_version)" 0.3.5/0.3.6 "20a: board package: installed 0.3.5, latest 0.3.6 (a subpackage and tsx-base do not count)"
@@ -563,7 +567,9 @@ printf "$SIM_BOARD" > "$T/sim.txt"; conf auto on
 NOWDATE=2026-02-03 NOWHHMM=04:00 APK_UPGRADE_RC=3 run >/dev/null
 grep -q '^CALL reboot' "$T/calls" && { echo "FAIL: 20e: restarted after a failed install"; fail=1; }
 chk "$(ha .restart_required)/$(jf "$T/run/update.json" .last_result)" "false/apk upgrade rc=3" "20e: failed install"
-chk "$(ha .latest_version)" 0.3.6 "20e: the update is still offered"
+chk "$(ha .latest_version)" 0.3.5 "20e: in the window the panel tries again by itself: no update shown"
+NOWDATE=2026-02-03 NOWHHMM=05:15 run >/dev/null
+chk "$(ha .latest_version)" 0.3.6 "20e: after the window the failed update shows"
 
 # 20f: the settings: new keys, old keys, the override of panel.conf, bad values
 cfg() { printf '%s' "$1" > "$T/autoupdate.conf"; }
@@ -635,7 +641,7 @@ conf auto on
 
 # 20j: TSX_PKG_PREFIX names the packages of the board family
 # Without the value, the prefix is tsx-$TSX_FAMILY. The made-up board does not set it.
-reset_state 22
+reset_state 22; conf manual on
 printf '(1/2) Upgrading cp-board (0.3.5-r2 -> 0.3.6-r0)\n(2/2) Upgrading tsx-base (0.3.5-r0 -> 0.3.6-r0)\n' > "$T/sim.txt"
 NOWDATE=2026-02-06 NOWHHMM=12:00 run check >/dev/null
 chk "$(ha .installed_version)/$(ha .latest_version)" "0.3.5/0.3.5 + 2 packages" "20j: default prefix: cp-board is not the board package"
@@ -650,7 +656,7 @@ chk "$(jf "$T/run/update.json" .reboot_pending)" true "20j: prefix cp: the kerne
 printf '(1/1) Upgrading tsx-fake-board (0.3.5-r2 -> 0.3.6-r0)\n' > "$T/sim.txt"
 TSX_PKG_PREFIX=cp NOWDATE=2026-02-06 NOWHHMM=12:04 run check >/dev/null
 chk "$(ha .latest_version)" "0.3.5 + 1 package" "20j: prefix cp: tsx-fake-board is not the board package"
-reset_state 23
+reset_state 23; conf auto on
 
 # 20k: tsx_board_pre_update runs before the first change and can stop the install
 HOOK="$T/hook.out"
@@ -1221,11 +1227,11 @@ unset TSX_RESTART_BY_FILES TSX_BOOT_PATH_SERVICES TSX_RESTART_CLASS
 unset TSX_FAKE_RESTART_LOG
 unset TSX_FAKE_PRE_UPDATE TSX_FAKE_PRE_UPDATE_PEEK TSX_FAKE_POST_UPDATE TSX_FAKE_POST_UPDATE_FIELDS
 reset_state 45
-# 20l-16: a board without the hook keeps its old behaviour: the boot leaves in_progress as it is
+# 20l-16: a board without the hook: the boot ends a stale in_progress too
 NOWDATE=2026-02-15 NOWHHMM=12:20 run check >/dev/null
 sed -i -e 's/^in_progress.*/in_progress 1/' "$T/state/fields"
 echo boot-60 > "$T/bootid"; NOWDATE=2026-02-15 NOWHHMM=12:21 run boot >/dev/null
-chk "$(sed -n 's/^in_progress //p' "$T/state/fields")" "1" "20l-16: no hook: the boot does not touch in_progress"
+chk "$(sed -n 's/^in_progress //p' "$T/state/fields")" "0" "20l-16: no hook: the boot ends in_progress"
 [ -e "$T/run/restart-block" ] && { echo "FAIL: 20l-16: no hook: a restart-block file"; fail=1; }
 reset_state 61
 # 20l-16b: a board without hooks: no compare of the installed packages (one apk info -v after the upgrade,
@@ -1579,6 +1585,148 @@ reset_state 82; conf auto on
 grep -qi chromium "$T/apk.calls" "$T/calls" "$T/tsx-autoupdate.log" && { echo "FAIL: 14: a Chromium call or log line"; fail=1; }
 grep -q '^APK-FD8 .*autoupdate.lock' "$T/fd8.log" 2>/dev/null && { echo "FAIL: 14: apk upgrade got the descriptor of the lock"; fail=1; }
 grep -qE '^APK-FD[89].*autoupdate(-apk)?\.lock' "$T/fd8.log" 2>/dev/null && { echo "FAIL: 14: apk update or upgrade got a lock descriptor: $(grep -E 'autoupdate(-apk)?\.lock' "$T/fd8.log" | sort -u)"; fail=1; }
+
+# ---- 22: the quiet view: the mode auto shows an update only when a person must act ----
+view() { ha '[.installed_version, .latest_version, .restart_required] | map(tostring) | join("|")'; }
+QUIET="0.3.5|0.3.5|false"
+D=1767240000   # an epoch time for wait_since
+# 22a: pending, the screen is on in the window: nothing shows, the real state is in update.json
+reset_state 220; conf auto on; echo "on 40" > "$T/idled"; printf "$SIM_BOARD" > "$T/sim.txt"
+NOWDATE=2026-03-01 NOWHHMM=04:00 NOWEPOCH=$D run >/dev/null
+chk "$(view)" "$QUIET" "22a: pending in the mode auto: no update shown"
+chk "$(ha .release_summary)" "Automatic update is on. The panel installs updates by itself in the window 03:00-05:00, while the screen is off." "22a: the notes"
+chk "$(sed -n 's/^latest //p' "$T/run/update.state")" 0.3.5 "22a: update.state (panel app): no update shown"
+chk "$(jf "$T/run/update.json" '[.latest_version, .pending_count] | join("|")')" "0.3.6|2" "22a: update.json has the real state"
+NOWEPOCH=$D NOWHHMM=12:00 run status | grep -q '^latest: *0.3.6$' || { echo "FAIL: 22a: status does not show the pending release"; fail=1; }
+NOWEPOCH=$D NOWHHMM=12:00 run status | grep -q '^Home Assistant: no update shown' || { echo "FAIL: 22a: status does not say that Home Assistant shows no update"; fail=1; }
+# 22b: still open one day later: quiet. Two days later: shown, with the reason. No check outside the window.
+reset_calls
+NOWDATE=2026-03-02 NOWHHMM=05:59 NOWEPOCH=$((D + 93599)) run >/dev/null
+grep -q '^APK update' "$T/apk.calls" && { echo "FAIL: 22b: a check outside the window"; fail=1; }
+sed -i "s/^checked_at .*/checked_at $((D + 100000))/" "$T/state/fields"   # the check of the next night
+NOWDATE=2026-03-02 NOWHHMM=12:00 NOWEPOCH=$((D + 172799)) run >/dev/null
+chk "$(view)" "$QUIET" "22b: open for less than two days: quiet"
+NOWDATE=2026-03-03 NOWHHMM=12:00 NOWEPOCH=$((D + 172800)) run >/dev/null
+chk "$(view)" "0.3.5|0.3.6|false" "22b: open for two days: shown"
+ha .release_summary | head -n 1 | grep -q 'could not finish the update by itself for two days' || { echo "FAIL: 22b: no reason"; fail=1; }
+grep -q '^APK update' "$T/apk.calls" && { echo "FAIL: 22b: a check outside the window"; fail=1; }
+# 22c: the panel does it at last: quiet again, also while the restart is on its way
+echo 0.3.6 > "$T/board.next"; echo blank > "$T/idled"
+NOWDATE=2026-03-04 NOWHHMM=04:00 NOWEPOCH=$((D + 259200)) run >/dev/null
+grep -q '^CALL reboot' "$T/calls" || { echo "FAIL: 22c: no restart"; fail=1; }
+echo boot-221 > "$T/bootid"; : > "$T/sim.txt"
+NOWDATE=2026-03-04 NOWHHMM=04:15 NOWEPOCH=$((D + 260100)) run >/dev/null
+chk "$(view)|$(ha .release_summary)" "0.3.6|0.3.6|false|up to date" "22c: after the restart"
+chk "$(sed -n 's/^wait_since //p' "$T/state/fields")" "" "22c: nothing is open"
+# 22d: AUTO_RESTART=off: the install is automatic, the restart is not: shown
+rm -f "$T/state/reboot-marker"; reset_state 222; conf auto off; printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+NOWDATE=2026-03-05 NOWHHMM=04:00 NOWEPOCH=$D run >/dev/null
+chk "$(view)" "0.3.5|0.3.6 (restart required)|true" "22d: a restart that only a person starts shows"
+# the setting changes to on: the panel restarts by itself in the next window, so it is quiet
+conf auto on; NOWHHMM=12:00 NOWEPOCH=$D run refresh >/dev/null
+chk "$(view)" "$QUIET" "22d: AUTO_RESTART on again: quiet"
+# 22e: manual shows the update, a change to auto hides it and starts the two days now
+reset_state 223; conf manual on; printf "$SIM_BOARD" > "$T/sim.txt"
+NOWDATE=2026-03-06 NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null
+chk "$(view)" "0.3.5|0.3.6|false" "22e: manual: shown"
+conf auto on; NOWHHMM=12:00 NOWEPOCH=$((D + 900000)) run refresh >/dev/null
+chk "$(view)" "$QUIET" "22e: auto: quiet"
+# 22f: a clock that was wrong does not count as two days
+sed -i 's/^wait_since .*/wait_since 300/' "$T/state/fields"
+NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null
+chk "$(view)|$(sed -n 's/^wait_since //p' "$T/state/fields")" "$QUIET|$D" "22f: a time before 2024 starts again"
+# 22g: a repository that stays away, with nothing pending
+reset_state 224; conf auto on
+echo 'WARNING: updating and opening https://dl-cdn.alpinelinux.org/alpine/v3.24/main/armv7/APKINDEX.tar.gz: DNS: name does not exist' > "$T/update.txt"
+NOWDATE=2026-03-07 NOWHHMM=04:00 NOWEPOCH=$D run >/dev/null
+chk "$(view)" "$QUIET" "22g: a repository away for one night: quiet"
+NOWDATE=2026-03-09 NOWHHMM=04:00 NOWEPOCH=$((D + 172800)) run >/dev/null
+chk "$(view)" "0.3.5|0.3.5 (check the panel)|false" "22g: away for two days: shown"
+: > "$T/update.txt"
+NOWDATE=2026-03-09 NOWHHMM=04:15 NOWEPOCH=$((D + 173700)) run >/dev/null
+chk "$(view)" "$QUIET" "22g: back again: quiet"
+# 22h: the health check after the update fails: shown. A later tick checks again.
+reset_state 225; conf auto on; rm -rf "$T/state"; mkdir -p "$T/state"; : > "$T/state/reboot-marker"
+NOWHHMM=04:00 RC_SERVICE_RC=1 run healthcheck >/dev/null
+chk "$(ha .latest_version | sed 's/^[^ ]* //')" "(check the panel)" "22h: a failed health check shows"
+ha .release_summary | grep -q 'kiosk service not running' || { echo "FAIL: 22h: no reason: $(ha .release_summary)"; fail=1; }
+NOWHHMM=12:00 RC_SERVICE_RC=1 run >/dev/null
+chk "$(ha .latest_version | sed 's/^[^ ]* //')" "(check the panel)" "22h: it stays while the check fails"
+printf '#!/bin/sh\necho 200\n' > "$T/bin/curl"
+NOWHHMM=12:15 run >/dev/null
+chk "$(view)" "$QUIET" "22h: the panel is fine again: quiet"
+# 22i: a person installs in the mode auto: the full view while it runs
+reset_state 226; conf auto on; printf "$SIM_BOARD" > "$T/sim.txt"; echo 0.3.6 > "$T/board.next"
+NOWHHMM=12:00 run now >/dev/null
+chk "$(jf "$T/during.json" '[.in_progress, .latest_version] | map(tostring) | join("|")')" "true|0.3.6" "22i: install now in the mode auto: the progress shows"
+
+fld() { sed -n "s/^$1 //p" "$T/state/fields"; }
+setf() { sed -i "s/^$1 .*/$1 $2/" "$T/state/fields"; }
+# 22j: no tick in the window (no power at night, or a window with no quarter hour): a check by day,
+# one in 26 hours, no install, and the update shows after two days
+reset_state 227; conf auto on; printf "$SIM_BOARD" > "$T/sim.txt"
+for h in 0 1 25 26 47; do NOWHHMM=12:00 NOWEPOCH=$((D + h * 3600)) run >/dev/null; done
+chk "$(grep -c '^APK update' "$T/apk.calls")/$(grep -c '^APK upgrade$' "$T/apk.calls")" 2/0 "22j: checks at 0 and 26 hours, no install"
+chk "$(view)" "$QUIET" "22j: quiet for two days"
+NOWHHMM=12:00 NOWEPOCH=$((D + 172800)) run >/dev/null
+chk "$(view)" "0.3.5|0.3.6|false" "22j: shown after two days"
+reset_state 228; printf 'MODE=auto\nWINDOW=03:05-03:10\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"; printf "$SIM_BOARD" > "$T/sim.txt"
+for h in 0 48; do NOWHHMM=03:15 NOWEPOCH=$((D + h * 3600)) run >/dev/null; done
+chk "$(view)" "0.3.5|0.3.6|false" "22j: a window with no tick: shown after two days"
+# 22k: a failed install does not mark a later update as failed
+reset_state 229; conf auto on; printf "$SIM_BOARD" > "$T/sim.txt"
+NOWHHMM=04:00 NOWEPOCH=$D APK_UPGRADE_RC=1 run >/dev/null
+NOWHHMM=05:15 NOWEPOCH=$((D + 4500)) run >/dev/null
+ha .release_summary | grep -q 'automatic install failed (apk upgrade rc=1)' || { echo "FAIL: 22k: the failure does not show: $(ha .release_summary)"; fail=1; }
+: > "$T/sim.txt"; NOWHHMM=04:00 NOWEPOCH=$((D + 86400)) run >/dev/null
+printf '(1/1) Upgrading libfoo (1.0-r0 -> 1.1-r0)\n' > "$T/sim.txt"; echo "on 40" > "$T/idled"
+NOWHHMM=04:00 NOWEPOCH=$((D + 864000)) run >/dev/null; NOWHHMM=05:15 NOWEPOCH=$((D + 868500)) run >/dev/null
+chk "$(view)" "$QUIET" "22k: another update later, not tried yet: quiet"
+echo blank > "$T/idled"; NOWHHMM=04:00 NOWEPOCH=$((D + 950400)) APK_UPGRADE_RC=1 run >/dev/null; NOWHHMM=05:15 NOWEPOCH=$((D + 954900)) run >/dev/null
+chk "$(view)" "0.3.5|0.3.5 + 1 package|false" "22k: it fails too: shown"
+# 22l: a damaged wait_since: the boot writes the status. refresh keeps a time in the future (the clock is behind)
+for v in 17x 08; do
+	setf wait_since $v; rm -f "$T/run/update.state"
+	NOWHHMM=12:00 NOWEPOCH=$((D + 954900)) run boot >/dev/null 2>&1; chk "$?/$([ -s "$T/run/update.state" ] && echo written)" 0/written "22l: boot with wait_since $v"
+done
+setf wait_since $((D + 954900)); NOWHHMM=12:00 NOWEPOCH=$D run refresh >/dev/null
+chk "$(fld wait_since)" $((D + 954900)) "22l: refresh keeps wait_since"
+setf wait_since ""
+( flock 8; NOWHHMM=12:00 NOWEPOCH=$D run refresh >/dev/null 8>&-; fld wait_since ) 8>>"$T/run/autoupdate.lock" | grep -q . && { echo "FAIL: 22l: refresh wrote the state while another run holds the lock"; fail=1; }
+# 22m: health: a page that wants a login answers, so it is reachable. An error of the server is a failure
+for c in 200/OK 401/OK 404/OK 502/FAILED 000/FAILED; do
+	: > "$T/state/reboot-marker"; printf '#!/bin/sh\necho %s\n' "${c%/*}" > "$T/bin/curl"
+	NOWHHMM=12:00 NOWEPOCH=$D run healthcheck >/dev/null; h=$(fld health); chk "${h%%:*}" "${c#*/}" "22m: http ${c%/*}"
+done
+# a failure from a version without health_ha: the Home Assistant connection still counts
+setf health "FAILED: panel app not connected to Home Assistant (after 180 s)"; setf health_ha ""
+printf '#!/bin/sh\necho 200\n' > "$T/bin/curl"; mkdir -p "$T/runlevels/default"; : > "$T/runlevels/default/tsx-panel-app"; : > "$T/initd/tsx-panel-app"
+printf 'pid %s\nfirst_frame 1\nha_connected 0\n' "$$" > "$T/run/panel-app.state"
+NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null; h=$(fld health); chk "${h%%:*}" FAILED "22m: not connected: still failed"
+sed -i 's/^ha_connected.*/ha_connected 1/' "$T/run/panel-app.state"
+NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null; chk "$(fld health)" OK "22m: connected: OK"
+# 22n: the check again: one call in a tick, no lock descriptor in it, and none after the result OK
+printf '#!/bin/sh\nreadlink /proc/self/fd/8 | grep autoupdate.lock >> "%s/curl.fd8"\necho call >> "%s/curl.n"\necho 502\n' "$T" "$T" > "$T/bin/curl"
+setf health "FAILED: page not reachable (http 502)"; NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null
+chk "$(grep -c call "$T/curl.n")/$([ -s "$T/curl.fd8" ] && echo lock)" 1/ "22n: one check without the lock descriptor"
+setf health OK; NOWHHMM=12:15 NOWEPOCH=$D run >/dev/null; chk "$(grep -c call "$T/curl.n")" 1 "22n: no check after OK"
+# 22o: a board step that did not end shows at once and asks for the power, also after a killed run
+for s in owed "retry 1"; do
+	reset_state 230; conf auto on; NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null
+	setf post_update "$s"; NOWHHMM=12:15 NOWEPOCH=$((D + 900)) run >/dev/null
+	chk "$(view)" "0.3.5|0.3.5 (not finished)|false" "22o: $s: shown at once"
+	ha .release_summary | head -n 1 | grep -q 'did not finish. Keep the power on' || { echo "FAIL: 22o: $s: no reason"; fail=1; }
+	setf in_progress 1; NOWHHMM=12:30 NOWEPOCH=$((D + 1800)) run >/dev/null
+	chk "$(ha .in_progress)|$(view)|$(fld post_update)" "false|0.3.5|0.3.5 (not finished)|false|$s" "22o: $s after a killed run"
+done
+# 22p: a killed run: a board step by hand (post_update empty) can still write, so "busy" stays. No hook: it ends
+reset_state 231; NOWHHMM=12:00 NOWEPOCH=$D run >/dev/null
+setf in_progress 1; NOWHHMM=12:15 NOWEPOCH=$((D + 900)) run >/dev/null; chk "$(fld in_progress)" 0 "22p: no hook: a killed run ends"
+printf 'tsx_board_post_update() { return 0; }\n' > "$T/hookboard.sh"; cat "$TSX_BOARD_CONF" >> "$T/hookboard.sh"
+setf in_progress 1; TSX_BOARD_CONF="$T/hookboard.sh" NOWHHMM=12:30 NOWEPOCH=$((D + 1800)) run >/dev/null
+chk "$(fld in_progress)/$(cat "$T/run/restart-block" 2>/dev/null)" 1/busy "22p: a hook and nothing owed: busy stays"
+setf post_update owed; TSX_BOARD_CONF="$T/hookboard.sh" NOWHHMM=12:45 NOWEPOCH=$((D + 2700)) run >/dev/null
+chk "$(fld in_progress)/$(cat "$T/run/restart-block" 2>/dev/null)" "0/hold owed" "22p: a hook and owed: hold owed"
 
 [ $fail = 0 ] && echo "PASS tsx-autoupdate flow (check/install/window/idle/status/healthcheck/repositories/kernel/new packages/panel app/board hooks/STOP holds)"
 exit $fail

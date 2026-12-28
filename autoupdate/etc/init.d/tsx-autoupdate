@@ -2,12 +2,12 @@
 # Schedules tsx-autoupdate through the existing crond (see kiosk's own
 # KIOSK_RESTART_AT for the same idiom: an idempotent, tagged line in
 # /etc/crontabs/root, rewritten on every start). Both modes (auto and manual)
-# check on the schedule, so the line is always there. At each start the
+# use the schedule, so the line is always there. At each start the
 # script records the running release (tsx-autoupdate boot), which ends the
-# state "restart required". In the background, it runs "tsx-autoupdate check"
-# once: /run/tsx is empty after a boot, and the status there (the HA update
-# entity via tsx-esphome/tsx-mqtt) would otherwise read "unknown" until the
-# first cron tick. Then it runs the post-update health check after a boot
+# state "restart required", and writes the status to /run/tsx. In the mode
+# manual, it runs "tsx-autoupdate check" once in the background, so Home
+# Assistant has a fresh state before the first cron tick. The mode auto checks
+# only in its window. Then it runs the post-update health check after a boot
 # that followed an update restart (tsx-boot-ok's "background, delayed, never
 # delays boot" pattern).
 description="Schedule automatic Alpine package updates (tsx-autoupdate)"
@@ -31,7 +31,7 @@ start() {
 	echo "*/15 * * * * /usr/local/sbin/tsx-autoupdate >/dev/null 2>&1 # tsx-autoupdate" >> /etc/crontabs/root
 	/usr/local/sbin/tsx-autoupdate boot >/dev/null 2>&1
 	( sleep "$CHECK_DELAY"
-	  /usr/local/sbin/tsx-autoupdate check
+	  [ "$(/usr/local/sbin/tsx-autoupdate get mode)" = auto ] || /usr/local/sbin/tsx-autoupdate check
 	  [ "$HEALTH_DELAY" -gt "$CHECK_DELAY" ] && sleep $((HEALTH_DELAY - CHECK_DELAY))
 	  /usr/local/sbin/tsx-autoupdate healthcheck 2>&1 | logger -t tsx-autoupdate
 	) >/dev/null 2>&1 &

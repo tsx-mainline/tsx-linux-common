@@ -4,12 +4,12 @@ The package tsx-autoupdate installs the package updates of a panel. It runs on t
 
 ## Modes
 
-The mode decides when the panel installs an update. Both modes check on the schedule, so Home Assistant always shows the state of the packages.
+The mode decides who installs an update.
 
 | Mode | Behavior |
 |---|---|
-| `auto` | The panel installs inside `WINDOW` while the screen is idle. |
-| `manual` | The panel never installs by itself. Home Assistant shows the update. A person starts the install. |
+| `auto` | The panel checks inside `WINDOW` and installs there while the screen is idle. Home Assistant shows no update, unless a person must act (see [The mode auto shows no update](#the-mode-auto-shows-no-update)). |
+| `manual` | The panel checks every 15 minutes and never installs by itself. Home Assistant shows the update. A person starts the install. |
 
 An install from Home Assistant (the Install button of the entity Update, or `tsx-autoupdate now`) installs at once in both modes. It ignores the window and the idle screen.
 
@@ -44,7 +44,7 @@ The older keys `ENABLED=0` (same as `MODE=manual`) and `REBOOT=never` (same as `
 
 ## Schedule
 
-The service `tsx-autoupdate` adds a line to `/etc/crontabs/root`. `crond` runs `tsx-autoupdate` every 15 minutes. Each run does these steps:
+The service `tsx-autoupdate` adds a line to `/etc/crontabs/root`. `crond` runs `tsx-autoupdate` every 15 minutes. In the mode `auto` outside `WINDOW`, a run only writes the status again. But if the last check is older than 26 hours, it also checks. This helps a panel that has no power at night. Each other run does these steps:
 
 1. It runs `apk update` and `apk upgrade --simulate`. The pending list holds the upgrades and the new packages (a new dependency of an upgraded package).
 2. In the mode `auto`, it installs only inside `WINDOW` and only while the screen is idle. In the mode `manual`, it stops here.
@@ -70,7 +70,28 @@ Other states of the latest version:
 - The install needs a restart and the panel did not restart: `<release> (restart required)`. The release is the new one, or the running one when the release number did not change.
 - Nothing is pending: the installed version.
 
+## The mode auto shows no update
+
+In the mode `auto`, Home Assistant and the panel app see the installed version as the latest one while the panel can do the work by itself. "Restart required" is off too. The update shows only in these cases, and the release notes start with the reason:
+
+| Case | When it shows |
+|---|---|
+| A STOP hold, or a board step that waits for a person | At once |
+| A board step did not end (`owed` or `retry 1`). The panel tries again in the window, but keep the power on until then | At once |
+| The panel needs a restart, and Automatic restart is off | At once |
+| The install failed | At the end of the window. In the window, the panel tries again every 15 minutes |
+| Packages or a restart wait for two days, for example because the screen is never off in the window | After two days |
+| The panel cannot reach a package repository for two days | After two days |
+| The health check after an update restart failed | At once. The panel checks again every 15 minutes, and the entry goes away when the check is good |
+| A person started the install with `tsx-autoupdate now` | While it runs |
+
+When no package and no restart waits, the latest version is `<release> (check the panel)` and the title is `TSX <host>: automatic update needs help`.
+
+`tsx-autoupdate status` and `/run/tsx/update.json` always have the real state. The line `Home Assistant` of the status says whether the update shows, and why. A change from `manual` to `auto` starts the two days again.
+
 ## What Home Assistant shows
+
+This table is for the mode `manual`, and for the mode `auto` in the cases above.
 
 Home Assistant shows the title, the two versions and the release notes. The release notes are Markdown, with one package on each line.
 
@@ -242,11 +263,11 @@ Before an update restart, `tsx-autoupdate` writes `/var/lib/tsx/autoupdate/reboo
 
 | Panel | The check |
 |---|---|
-| Kiosk (`/etc/init.d/kiosk` exists) | The `kiosk` service runs and the page of `KIOSK_URL` answers with an HTTP status 2xx or 3xx. |
+| Kiosk (`/etc/init.d/kiosk` exists) | The `kiosk` service runs and the page of `KIOSK_URL` answers with an HTTP status below 500. |
 | Panel app (`/etc/init.d/tsx-panel-app` exists and the service is in a runlevel) | The `tsx-panel-app` service runs. The process in `/run/tsx/panel-app.state` runs and drew its first frame. If the app had Home Assistant before the restart, it connected again. The check waits for this at most `HEALTH_TIMEOUT` seconds. |
 | Neither | No check. The result is OK. |
 
-The result is `OK` or `FAILED: REASON`. The status shows `checking` while the check runs. A panel with no update restart shows no result.
+The result is `OK` or `FAILED: REASON`. After a failure, each scheduled run checks again. The status shows `checking` while the check runs. A panel with no update restart shows no result.
 
 The panel app writes `/run/tsx/panel-app.state` at its start, at its first frame and at each change of the Home Assistant connection:
 

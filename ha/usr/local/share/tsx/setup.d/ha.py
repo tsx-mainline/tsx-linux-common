@@ -112,8 +112,8 @@ TEXT = {
     "url_required": "the Home Assistant URL is required",
     "submit_label": "Save and open Home Assistant",
     "done_text": "Saved. This panel will load Home Assistant now.",
-    "update_mode_hint": "Auto installs updates in the update window. Manual only shows the update in Home Assistant. "
-                        "Install in Home Assistant works in both modes.",
+    "update_mode_hint": "Auto installs updates in the update window. Home Assistant then shows an update only when a "
+                        "person must act. Manual only shows the update in Home Assistant, and you install it there.",
     "controls_hint": "These controls act at once, like the overlay of the panel and the Home Assistant entities. "
                      "The times and the update settings are saved in the settings of the panel.",
     "dark_hint": "On: pages use the dark color scheme. Home Assistant then shows its dark theme when the theme of "
