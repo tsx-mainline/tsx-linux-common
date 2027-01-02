@@ -104,6 +104,7 @@ class PanelDevice:
     emmc_life_a: Optional[SensorEntity] = None
     emmc_life_b: Optional[SensorEntity] = None
     emmc_eol: Optional[TextSensorEntity] = None
+    rescue_problem: Optional[BinarySensorEntity] = None
     nfc: bool = False
     ledbar_fx: bool = False
     ledbar_leds: bool = False
@@ -355,6 +356,15 @@ def build_entities(server, backend: PanelBackend, taken=()) -> PanelDevice:
         )
         entities += [emmc_life_a, emmc_life_b, emmc_eol]
 
+    rescue_problem = None
+    if backend.rescue_present():
+        rescue_problem = BinarySensorEntity(
+            server, key_for("rescue_problem"), "Rescue system", "rescue_problem",
+            get_state=backend.get_rescue_problem, device_class="problem",
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        )
+        entities.append(rescue_problem)
+
     # ---- front-key events (one HA `event` entity per key, like tsx-mqtt) -------
     keys = []
     for name in backend.key_names():
@@ -376,7 +386,7 @@ def build_entities(server, backend: PanelBackend, taken=()) -> PanelDevice:
         update=update, restart_required=restart_required, update_mode=update_mode, auto_restart=auto_restart,
         keys=keys, orientation=orientation, _pulse_since=time.time(),
         usb_power=usb_power, presence=presence, distance=distance, poe_class=poe_class,
-        emmc_life_a=emmc_life_a, emmc_life_b=emmc_life_b, emmc_eol=emmc_eol, nfc=backend.nfc_present(),
+        emmc_life_a=emmc_life_a, emmc_life_b=emmc_life_b, emmc_eol=emmc_eol, rescue_problem=rescue_problem, nfc=backend.nfc_present(),
         ledbar_fx=ledbar_fx, ledbar_leds=ledbar_leds, ledbar_actions=ledbar_actions, dark_mode=dark_mode,
         key_leds_screen_off=key_leds_screen_off, plugin_entities=plugin_entities,
         _server=server, _key_for=key_for, _ledbar_stamp=ledbar_stamp,
@@ -569,6 +579,7 @@ def poll(device: PanelDevice, broadcast: Callable[[list], None],
                    device.touched_recently, device.update, device.restart_required, device.update_mode,
                    device.auto_restart, device.presence, device.distance, device.usb_power,
                    device.poe_class, device.emmc_life_a, device.emmc_life_b, device.emmc_eol,
+                   device.rescue_problem,
                    device.key_leds_screen_off, device.dark_mode):
         if entity is None:
             continue

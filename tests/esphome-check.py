@@ -46,7 +46,7 @@ async def main(args) -> int:
             "verbose_boot", "dark_mode",
         }
         optional = {"ledbar", "key_leds", "key_leds_screen_off", "key_power", "key_home",
-                    "emmc_life_a", "emmc_life_b", "emmc_eol"}
+                    "emmc_life_a", "emmc_life_b", "emmc_eol", "rescue_problem"}
         if not args.bare:
             want |= optional
         if args.voice:
@@ -84,6 +84,9 @@ async def main(args) -> int:
             assert state("emmc_life_a").state == 10.0 and state("emmc_life_b").state == 20.0, (state("emmc_life_a"), state("emmc_life_b"))
             assert state("emmc_eol").state == "normal", state("emmc_eol")
             assert all(by_id[o].entity_category == 2 for o in ("emmc_life_a", "emmc_life_b", "emmc_eol"))
+            assert state("rescue_problem").state is True and by_id["rescue_problem"].device_class == "problem", state("rescue_problem")
+            assert by_id["rescue_problem"].entity_category == 2
+            print("OK: a failed repair of the rescue system is a problem (diagnostic entity)")
             print("OK: eMMC life used 10 / 20 %, end of life normal (diagnostic entities)")
 
         text_state = states.get(by_id["kiosk_url"].key)

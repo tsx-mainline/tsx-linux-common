@@ -36,6 +36,9 @@
 #   switch "Auto brightness"  tsx-als auto on|off
 #   sensor "eMMC life used A/B", "eMMC end of life"  (diagnostic. Only with
 #                         /run/tsx/emmc.state, which tsx-emmc-state writes)
+#   binary_sensor "Rescue system"  ON (problem) when the rescue system is
+#                         damaged and the panel could not repair it. Only with
+#                         /run/tsx/rescue.state, which a tool of the board writes
 #   number "Volume"       0..100 % of the ALSA "Master" softvol (only when the
 #                         sound card exists. /etc/asound.conf)
 #   update "Update"       status of tsx-autoupdate (the installed and the
@@ -191,6 +194,7 @@ has_distance() { has_presence && [ "$(pres_kind)" = tof ]; }
 has_usbpower() { [ -r "$R/usb-power.state" ]; }
 has_poe() { [ -r "$R/poe.state" ]; }
 has_emmc() { [ -r "$R/emmc.state" ]; }
+has_rescue() { [ -r "$R/rescue.state" ]; }
 has_nfc() { "$PCTL" has nfc >/dev/null 2>&1; }
 # thr_check NAME VALUE ABS REL: the rate limit of a sensor. VALUE is a number or "none".
 # It prints what to send and succeeds, or it prints nothing and fails. The state
@@ -335,6 +339,9 @@ discovery() {
 		done
 		pub -r "$DP/sensor/$NODE/emmc_eol/config" "{\"name\":\"eMMC end of life\",\"uniq_id\":\"${NODE}_emmc_eol\",\"stat_t\":\"$BASE/emmc/eol\",\"ent_cat\":\"diagnostic\",\"icon\":\"mdi:harddisk-remove\",$AV,$DEV}"
 	fi
+	if has_rescue; then
+		pub -r "$DP/binary_sensor/$NODE/rescue_problem/config" "{\"name\":\"Rescue system\",\"uniq_id\":\"${NODE}_rescue_problem\",\"stat_t\":\"$BASE/rescue/problem\",\"dev_cla\":\"problem\",\"ent_cat\":\"diagnostic\",$AV,$DEV}"
+	fi
 	if has_nfc; then
 		pub -r "$DP/tag/$NODE/nfc/config" "{\"topic\":\"$BASE/nfc/tag_id\",\"value_template\":\"{{ value }}\",$DEV}"
 		pub -r "$DP/event/$NODE/nfc_tag/config" "{\"name\":\"NFC tag\",\"uniq_id\":\"${NODE}_nfc_tag\",\"stat_t\":\"$BASE/nfc/tag\",\"evt_typ\":[\"scanned\"],\"icon\":\"mdi:nfc-variant\",$AV,$DEV}"
@@ -463,6 +470,9 @@ emmc_state() {  # "LIFE_A LIFE_B EOL"
 	case $e in 0x01) e=normal;; 0x02) e=warning;; 0x03) e=urgent;; *) e=unknown;; esac
 	echo "$(emmc_life a) $(emmc_life b) $e"
 }
+rescue_state() {  # ON = damaged and not repaired
+	if [ "$(field "$R/rescue.state" problem)" = 1 ]; then echo ON; else echo OFF; fi
+}
 
 # backlight_key: BLK gets what a new backlight percent can come with, read
 # with shell built-ins (no process): the override that waits for the wake
@@ -538,7 +548,7 @@ update_hold() {
 	else rm -f "$M/hold.$1"; echo "$2"; fi
 }
 
-P_LED= P_KL= P_SCR= P_BL= P_BLK= P_ALS= P_VOL= P_UPD= P_BT= P_TR= P_PRES= P_USB= P_POE= P_EMMC= P_RR= P_UM= P_AR= P_DK= P_ALSA= P_LB= HAS_DARK=0
+P_LED= P_KL= P_SCR= P_BL= P_BLK= P_ALS= P_VOL= P_UPD= P_BT= P_TR= P_PRES= P_USB= P_POE= P_EMMC= P_RES= P_RR= P_UM= P_AR= P_DK= P_ALSA= P_LB= HAS_DARK=0
 publish_states() {  # $1 = force
 	f=${1:-}
 	if [ "$P_BAR" = yes ]; then
@@ -595,6 +605,10 @@ publish_states() {  # $1 = force
 	if has_emmc; then
 		v=$(emmc_state); if [ "$v" != "$P_EMMC" ] || [ -n "$f" ]; then
 			set -- $v; pub -r "$BASE/emmc/life_a" "$1"; pub -r "$BASE/emmc/life_b" "$2"; pub -r "$BASE/emmc/eol" "$3"; P_EMMC=$v; fi
+	fi
+	if has_rescue; then
+		v=$(rescue_state); if [ "$v" != "$P_RES" ] || [ -n "$f" ]; then
+			pub -r "$BASE/rescue/problem" "$v"; P_RES=$v; fi
 	fi
 	v=$(update_state); if [ "$v" != "$P_UPD" ] || [ -n "$f" ]; then
 		pub -r "$BASE/update/state" "$v"; P_UPD=$v; fi

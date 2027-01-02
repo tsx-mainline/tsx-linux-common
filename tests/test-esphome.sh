@@ -88,6 +88,7 @@ button power  KEY_F13 led=1
 button home   KEY_F14 led=2
 EOF
 printf 'life_a 0x01\nlife_b 0x02\neol 0x01\n' > "$F/run/tsx/emmc.state"
+printf 'problem 1\nstatus repair-failed\n' > "$F/run/tsx/rescue.state"
 echo 40000 > "$F/sys/thermal/temp"
 for b in tsx-ledbar tsx-keypad tsx-blank tsx-als; do
 	cat > "$F/bin/$b" <<EOF
@@ -491,7 +492,7 @@ wait_listening "$T/server-same.log" "$T/voice-same.log"
 BARE_PORT=$((API_PORT + 60))
 mkdir -p "$F/bare/run"
 cp -r "$F/run/tsx/." "$F/bare/run/"
-rm -f "$F/bare/run/emmc.state" "$F/ua-mode" "$F/ua-auto-restart"
+rm -f "$F/bare/run/emmc.state" "$F/bare/run/rescue.state" "$F/ua-mode" "$F/ua-auto-restart"
 printf 'leds no\nled 0 unknown\n' > "$F/bare/run/buttons.state"
 date +%s > "$F/bare/run/last-input"
 start_server standalone "$T/server-bare.log" "$BARE_PORT" Bare-Panel TSX_HA_API_KEY= \

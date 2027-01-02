@@ -363,17 +363,18 @@ class BinarySensorEntity(ESPHomeEntity):
     """A generic read-only on/off sensor ("touched recently": tsx-idled's
     last-input timestamp, see backend.get_touched_recently)."""
 
-    def __init__(self, server, key, name, object_id, get_state, device_class="", icon=""):
+    def __init__(self, server, key, name, object_id, get_state, device_class="", icon="", entity_category=0):
         ESPHomeEntity.__init__(self, server)
         self.key, self.name, self.object_id = key, name, object_id
         self._get_state, self.device_class, self.icon = get_state, device_class, icon
+        self.entity_category = entity_category
         self._state = False
 
     def handle_message(self, msg: message.Message) -> Iterable[message.Message]:
         if isinstance(msg, ListEntitiesRequest):
             yield ListEntitiesBinarySensorResponse(
                 object_id=self.object_id, key=self.key, name=self.name,
-                device_class=self.device_class, icon=self.icon,
+                device_class=self.device_class, icon=self.icon, entity_category=self.entity_category,
             )
         elif isinstance(msg, SubscribeHomeAssistantStatesRequest):
             yield self._state_msg()

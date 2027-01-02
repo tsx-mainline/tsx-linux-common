@@ -710,6 +710,15 @@ class PanelBackend:
     def get_emmc_eol(self) -> str:
         return {1: "normal", 2: "warning", 3: "urgent"}.get(self._emmc_code("eol") or 0, "unknown")
 
+    # ---- rescue system (written by the check of the board) ------------------------
+    def rescue_present(self) -> bool:
+        return (self.run_dir / "rescue.state").is_file()
+
+    def get_rescue_problem(self) -> bool:
+        """True when the rescue system is damaged and the panel could not
+        repair it."""
+        return (_field(self.run_dir / "rescue.state", "problem") or "").strip() == "1"
+
     # ---- NFC tags (tsx-nfcd) ------------------------------------------------------
     def nfc_present(self) -> bool:
         return self._panelctl("has", "nfc")[0]

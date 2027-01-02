@@ -62,6 +62,7 @@ The kiosk panels (this device) and the panel app ([panel-app.md](panel-app.md)) 
 | Presence | binary sensor, occupancy | With the part | No | `/run/tsx/presence.state`. For `PRESENCE=tof` and `pir` (see below) |
 | Update | update | yes | yes | The state of `tsx-autoupdate` |
 | Restart required | binary sensor | yes | yes | The state of `tsx-autoupdate` |
+| Rescue system | binary sensor, problem (diagnostic) | With `/run/tsx/rescue.state` | No | On when the rescue system of the panel is damaged and the panel could not repair it. A tool of the board writes the line `problem 0` or `problem 1`. The MQTT topic is `rescue/problem` |
 | Restart | button | yes | yes | |
 | Update mode | select, `auto` or `manual` | yes | yes | `UPDATE_MODE` |
 | Automatic restart | switch | yes | yes | `UPDATE_AUTO_RESTART` |

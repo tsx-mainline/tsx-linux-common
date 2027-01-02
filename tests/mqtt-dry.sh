@@ -261,6 +261,7 @@ ledbar_case NOFILE NOFILE cleared "LED bar tool, no bar attached"
 ledbar_case 'LEDBAR=yes\n' NOFILE cleared "LED bar tool, LEDBAR=yes, no bar attached"
 ledbar_case NOFILE 'bootloader\n' cleared "LED bar tool, bar in the bootloader (no light)"
 grep -qE 'emmc' "$T/out" && { echo "FAIL: eMMC entities announced without emmc.state"; fail=1; }
+grep -qE 'rescue' "$T/out" && { echo "FAIL: rescue entity announced without rescue.state"; fail=1; }
 grep -qE 'presence|distance|usb_power|poe_class|/tag/' "$T/out" && { echo "FAIL: entities announced for parts this panel does not have"; fail=1; }
 
 # The bar is off and has a last color. HA sees that color (not brightness 0) while the bar is
@@ -409,25 +410,29 @@ eq5 "$(grep -c '/config ' "$T5/out2")" "$(grep -c '/config ' "$T5/out7")" "the e
 # eMMC health from /run/tsx/emmc.state (tsx-emmc-state)
 T3=$T/hw; mkdir -p "$T3/run"
 printf 'life_a 0x01\nlife_b 0x0b\neol 0x02\n' > "$T3/run/emmc.state"
+printf 'problem 0\nstatus good\n' > "$T3/run/rescue.state"
 printf 'raw 12.50\nreport 12.5\nauto on\n' > "$T3/run/als.state"
 PATH=$T/bin:$PATH TSX_MQTT_DRY=1 TSX_MQTT_CONF=$T/mqtt.conf TSX_RUN_DIR=$T3/run TSX_IDLED_STATE=$T/idled \
 	TSX_BUTTONS_CONF=$T/none TSX_KIOSK_CONF=$T/none TSX_BACKLIGHT_DIR=$T/bl \
 	sh "$(P usr/local/sbin/tsx-mqtt)" < /dev/null > "$T3/out" 2>&1
 chk3() { grep -qF -- "$1" "$T3/out" || { echo "FAIL: emmc: missing: $1"; fail=1; }; }
 grep '/config {' "$T3/out" | while read -r _ _ t j; do echo "$j" | jq -e . >/dev/null || { echo "FAIL: bad JSON $t"; exit 1; }; done || fail=1
-for t in sensor/tsx-kiosk/emmc_life_a sensor/tsx-kiosk/emmc_life_b sensor/tsx-kiosk/emmc_eol sensor/tsx-kiosk/illuminance switch/tsx-kiosk/als_auto; do
+for t in sensor/tsx-kiosk/emmc_life_a sensor/tsx-kiosk/emmc_life_b sensor/tsx-kiosk/emmc_eol sensor/tsx-kiosk/illuminance switch/tsx-kiosk/als_auto binary_sensor/tsx-kiosk/rescue_problem; do
 	chk3 "PUB (retained) homeassistant/$t/config {"
 done
 chk3 'PUB (retained) tsx/tsx-kiosk/emmc/life_a 10'
 chk3 'PUB (retained) tsx/tsx-kiosk/emmc/life_b 110'
 chk3 'PUB (retained) tsx/tsx-kiosk/emmc/eol warning'
 chk3 'PUB (retained) tsx/tsx-kiosk/als/lux 12.5'
+chk3 'PUB (retained) tsx/tsx-kiosk/rescue/problem OFF'
 printf 'life_a 0x00\nlife_b 0x03\neol 0x03\n' > "$T3/run/emmc.state"
+printf 'problem 1\nstatus repair-failed\n' > "$T3/run/rescue.state"
 PATH=$T/bin:$PATH TSX_MQTT_DRY=1 TSX_MQTT_CONF=$T/mqtt.conf TSX_RUN_DIR=$T3/run TSX_IDLED_STATE=$T/idled \
 	TSX_BUTTONS_CONF=$T/none TSX_KIOSK_CONF=$T/none TSX_BACKLIGHT_DIR=$T/bl \
 	sh "$(P usr/local/sbin/tsx-mqtt)" < /dev/null > "$T3/out2" 2>&1
 grep -qF 'PUB (retained) tsx/tsx-kiosk/emmc/life_a none' "$T3/out2" && grep -qF 'PUB (retained) tsx/tsx-kiosk/emmc/life_b 30' "$T3/out2" \
 	&& grep -qF 'PUB (retained) tsx/tsx-kiosk/emmc/eol urgent' "$T3/out2" || { echo "FAIL: emmc: unreported life must be none, 0x03 must be 30 and urgent"; fail=1; }
+grep -qF 'PUB (retained) tsx/tsx-kiosk/rescue/problem ON' "$T3/out2" || { echo "FAIL: rescue: problem 1 must be ON"; fail=1; }
 
 # unconfigured: exits 0 quietly
 out=$(TSX_MQTT_CONF=/nonexistent sh "$(P usr/local/sbin/tsx-mqtt)"); rc=$?
